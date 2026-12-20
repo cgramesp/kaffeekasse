@@ -1,0 +1,15 @@
+{
+  "name": "Kaffeekasse",
+  "short_name": "Kaffeekasse",
+  "description": "Digitale Strichliste für die Siebträgermaschine",
+  "lang": "de",
+  "start_url": "./",
+  "scope": "./",
+  "display": "fullscreen",
+  "orientation": "landscape",
+  "background_color": "#f6efe6",
+  "theme_color": "#2b1d14",
+  "icons": [
+    { "src": "icons/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}
