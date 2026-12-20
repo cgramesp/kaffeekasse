@@ -216,6 +216,64 @@ form.gestapelt input { flex-basis: 100% !important; }
 .hinweisleiste { margin: 0 0 16px; padding: 12px 16px; border-radius: 10px; background: var(--warn-flaeche); color: var(--warn-text); }
 .tabelle.eingaenge td { padding-top: 4px; padding-bottom: 4px; }
 .tabelle.eingaenge td.zahl { white-space: nowrap; }
+
+/* ---------- Übersicht */
+.kacheln { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 16px; margin-bottom: 16px; }
+.kachel { background: var(--flaeche); border-radius: var(--radius); padding: 16px 20px; box-shadow: var(--schatten); display: flex; flex-direction: column; gap: 4px; }
+.kachel span { font-size: 14px; color: var(--leise); }
+.kachel b { font-size: 30px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.trend { font-size: 14px; }
+.trend.hoch, .trend.runter { color: var(--leise); }
+.spalten.zwei { grid-template-columns: minmax(320px, 1fr) minmax(420px, 1.4fr); }
+.zutun { margin: 0 0 12px; padding-left: 20px; display: flex; flex-direction: column; gap: 10px; line-height: 1.4; }
+.zutun .knopf { margin-left: 6px; }
+.legende { display: flex; gap: 16px; font-size: 14px; color: var(--leise); margin-bottom: 8px; }
+.legende i { display: inline-block; width: 12px; height: 12px; border-radius: 3px; margin-right: 6px; vertical-align: -1px; }
+.saeulen { display: flex; align-items: flex-end; gap: 8px; height: 220px; padding-top: 22px; border-bottom: 1px solid var(--linie); }
+.saeule { flex: 1; max-width: 64px; height: 100%; display: flex; flex-direction: column; justify-content: flex-end; align-items: stretch; position: relative; }
+.saeule-stapel { display: flex; flex-direction: column; gap: 2px; min-height: 2px; }
+.saeule-stapel span { display: block; min-height: 2px; }
+.saeule-stapel span:first-child { border-radius: 4px 4px 0 0; }
+.saeule-zahl { font-size: 13px; color: var(--leise); text-align: center; font-variant-numeric: tabular-nums; }
+.saeule-monat { position: absolute; bottom: -24px; left: -6px; right: -6px; text-align: center; font-size: 12px; color: var(--leise); white-space: nowrap; }
+.saeule.laufend .saeule-monat { color: var(--text); font-weight: 600; }
+.saeule:hover .saeule-stapel { filter: brightness(1.08); }
+.tabellenansicht { margin-top: 34px; }
+.tabellenansicht summary { cursor: pointer; color: var(--blau); min-height: var(--tipp); display: flex; align-items: center; }
+
+/* ---------- Maschine */
+.gross-zahl { font-size: 30px; font-weight: 600; margin: 4px 0; font-variant-numeric: tabular-nums; }
+.marke.warn { background: var(--warn-flaeche); color: var(--warn-text); }
+.pflege { border-bottom: 1px solid var(--linie); padding-bottom: 8px; margin-bottom: 8px; }
+.pflege label, form label.reihe-label { flex-direction: row; align-items: center; margin: 0; }
+.reihe > label { margin-bottom: 0; }
+.breit { flex: 1; }
+label.schalter { flex-direction: row; align-items: center; gap: 12px; font-size: 16px; color: var(--text); min-height: var(--tipp); }
+label.schalter input { width: 28px; height: 28px; min-height: 0; flex: none; accent-color: var(--marine); }
+
+/* ---------- Hinweise am Ruhebildschirm */
+.kiosk-hinweise { display: flex; gap: 10px; flex-wrap: wrap; justify-content: center; }
+.hinweis-knopf { display: inline-flex; align-items: center; gap: 8px; min-height: var(--tipp); padding: 0 18px; border-radius: 999px; background: var(--warn-flaeche); color: var(--warn-text); font-size: 17px; }
+.hinweis-knopf svg.ico { width: 20px; height: 20px; }
+.hinweis-knopf.still { background: var(--flaeche); color: var(--leise); box-shadow: inset 0 0 0 1.5px var(--linie); }
+.hinweis-warn { margin: 0; padding: 12px 20px; border-radius: 12px; background: var(--warn-flaeche); color: var(--warn-text); font-size: 19px; max-width: 640px; text-align: center; }
+.gesperrt-hinweis { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; text-align: center; }
+.gesperrt-hinweis h1 { font-size: 40px; margin: 0; }
+.gesperrt-hinweis p { font-size: 21px; max-width: 640px; margin: 0; color: var(--leise); }
+
+/* ---------- Einrichtung */
+.einrichtung { display: flex; flex-direction: column; }
+.schritte { display: flex; gap: 6px; list-style: none; margin: 0; padding: 0; flex: 1; counter-reset: schritt; }
+.schritte li { flex: 1; font-size: 14px; color: var(--leise); padding: 10px 12px; border-radius: 10px; background: var(--flaeche); box-shadow: inset 0 0 0 1.5px var(--linie); counter-increment: schritt; }
+.schritte li::before { content: counter(schritt) ". "; }
+.schritte li.an { background: var(--marine); color: #fff; box-shadow: none; }
+.schritte li.fertig { color: var(--gruen); }
+.assistent { max-width: 760px; margin: 0 auto; }
+.assistent textarea { width: 100%; }
+.assistent-fuss { justify-content: space-between; margin: 12px 0 0; }
+.haken-liste { list-style: none; padding: 0; font-size: 19px; display: flex; flex-direction: column; gap: 8px; }
+.haken-liste li::before { content: "○ "; color: var(--leise); }
+.haken-liste li.ja::before { content: "✓ "; color: var(--gruen); font-weight: 700; }
 label.sprachwahl { margin-top: 12px; align-items: flex-start; }
 .nur-druck { display: none; }
 
@@ -260,3 +318,8 @@ label.sprachwahl { margin-top: 12px; align-items: flex-start; }
   .nur-druck { display: block; }
   .inhalt { overflow: visible; }
 }
+
+/* In der Einrichtung liegen unten die Schrittknöpfe: Meldungen darüber zeigen. */
+body[data-ansicht="einrichtung"] .meldung { bottom: 110px; }
+.verbrauch { border-bottom: 1px solid var(--linie); padding-bottom: 10px; align-items: flex-end; }
+.verbrauch label .reihe { margin: 0; gap: 6px; }

@@ -39,6 +39,8 @@ let beschaeftigt = false;   // eine Aktion läuft: weitere Tipps ignorieren (kei
 let ansichtSeit = 0;        // Zeitpunkt des letzten Ansichtswechsels
 let letzteKarte = { hash: null, zeit: 0 };
 let letzterKlick = { schluessel: null, zeit: 0 };
+let rolle = null;     // nach der PIN: 'verwalter' oder 'vertreter'
+let rolleName = '';   // Name der Vertretung
 let sprache = 'de'; // Sprache der Kassen-Bildschirme; zurück auf Deutsch am Ruhebildschirm nach jedem Vorgang
 
 /** Text der Kassen-Bildschirme in der aktuellen Sprache. */
@@ -97,6 +99,8 @@ function zurRuhe() {
   rueckgaengigBeleg = null;
   zeitgeberSetzen(0);
   spracheSetzen('de');
+  rolle = null;
+  rolleName = '';
   zeige('ruhe');
 }
 
@@ -108,6 +112,34 @@ function meldung(text, art = 'fehler') {
   el.textContent = text;
   document.body.append(el);
   setTimeout(() => el.remove(), 4000);
+}
+
+let audio = null;
+
+/** Kurzer Ton (und Vibration, falls vorhanden): hell = gebucht, tief = geht nicht. */
+function ton(art) {
+  if (!zustand.einstellungen.ton) return;
+  try {
+    audio ??= new AudioContext();
+    if (audio.state === 'suspended') audio.resume();
+    const t0 = audio.currentTime;
+    const noten = art === 'ok' ? [[880, 0], [1320, 0.09]] : [[330, 0], [247, 0.15]];
+    for (const [frequenz, ab] of noten) {
+      const osc = audio.createOscillator();
+      const laut = audio.createGain();
+      osc.type = 'sine';
+      osc.frequency.value = frequenz;
+      laut.gain.setValueAtTime(0.0001, t0 + ab);
+      laut.gain.exponentialRampToValueAtTime(0.2, t0 + ab + 0.01);
+      laut.gain.exponentialRampToValueAtTime(0.0001, t0 + ab + 0.16);
+      osc.connect(laut).connect(audio.destination);
+      osc.start(t0 + ab);
+      osc.stop(t0 + ab + 0.18);
+    }
+    navigator.vibrate?.(art === 'ok' ? 30 : [60, 40, 60]);
+  } catch {
+    // ohne Ton weiter
+  }
 }
 
 /** Rückfrage im App-Stil (statt confirm, das im Kiosk fremd aussieht). */
@@ -162,8 +194,11 @@ const ANSICHTEN = {
           <h1>${t('ausweisVorhalten')}</h1>
           <p class="leise">${t('ausweisHinweis')}</p>
         </section>
-        <button class="gross zweit" data-aktion="namen" ${ohnePersonen ? 'disabled' : ''}>${t('ohneAusweis')}</button>
-        ${ohnePersonen ? `<p class="hinweis">${t('nochNiemand')}</p>` : ''}
+        ${kioskHinweise()}
+        ${!zustand.einstellungen.pinHash
+    ? `<button class="gross" data-aktion="einrichten">${t('einrichten')}</button><p class="hinweis">${t('einrichtenHinweis')}</p>`
+    : `<button class="gross zweit" data-aktion="namen" ${ohnePersonen ? 'disabled' : ''}>${t('ohneAusweis')}</button>
+        ${ohnePersonen ? `<p class="hinweis">${t('nochNiemand')}</p>` : ''}`}
       </main>`;
   },
 
@@ -202,6 +237,12 @@ const ANSICHTEN = {
           ${person.gast ? '' : `<span class="saldo ${saldoKlasse(person.saldoCent)}">${t('kontostand')} ${euro(person.saldoCent)}</span>`}
           ${sprachUmschalter()}
         </header>
+        ${L.buchungGesperrt(zustand, person) ? `
+        <section class="gesperrt-hinweis">
+          <div class="haken warnung">${ICO.frage}</div>
+          <h1>${t('gesperrtTitel')}</h1>
+          <p>${t('gesperrt', euro(zustand.einstellungen.sperrGrenzeCent))}</p>
+        </section>` : `
         <section class="sortengitter n${Math.min(sorten.length, 6)}">
           ${sorten.map((s) => `
             <button class="sortenknopf" data-aktion="buchen" data-id="${s.id}">
@@ -209,7 +250,7 @@ const ANSICHTEN = {
               <span class="sname">${esc(s.name)}</span>
               <span class="spreis">${euro(s.preisCent)}</span>
             </button>`).join('')}
-        </section>
+        </section>`}
         <div class="ablauf" style="--dauer:${SORTE_TIMEOUT_MS}ms"></div>
       </main>`;
   },
@@ -224,7 +265,9 @@ const ANSICHTEN = {
         <h1>${t('gebucht', esc(sorte.name))}</h1>
         <p class="betrag">${person.gast ? t('aufGaestekonto') : esc(person.name)} · ${euro(b.betragCent)}</p>
         ${person.gast ? '' : `<p class="saldo-gross ${saldoKlasse(person.saldoCent)}">${t('deinKontostand')} <strong>${euro(person.saldoCent)}</strong></p>`}
-        ${person.saldoCent < 0 && !person.gast ? `<p class="leise">${t('paypalHinweis')}</p>` : ''}
+        ${L.unterWarnGrenze(zustand, person)
+    ? `<p class="hinweis-warn">${t('bitteAusgleichen', euro(zustand.einstellungen.warnGrenzeCent))}</p>`
+    : person.saldoCent < 0 && !person.gast ? `<p class="leise">${t('paypalHinweis')}</p>` : ''}
         <button class="gross zweit rueckgaengig" data-aktion="rueckgaengig">${ICO.zurueck} ${t('rueckgaengig')}</button>
         <p class="auto-zu">${t('schliesstNach', RUECKGAENGIG_MS / 1000)}</p>
         <div class="ablauf" style="--dauer:${RUECKGAENGIG_MS}ms"></div>
@@ -277,20 +320,79 @@ const ANSICHTEN = {
   },
 
   verwaltung() {
-    const reiter = [
-      ['personen', 'Personen'], ['sorten', 'Sorten'], ['monate', 'Monate'], ['sicherung', 'Sicherung'], ['einstellungen', 'Einstellungen'],
-    ];
-    const aktiv = ansicht.reiter ?? 'personen';
+    const reiter = erlaubteReiter();
+    const aktiv = reiter.some(([k]) => k === ansicht.reiter) ? ansicht.reiter : 'uebersicht';
     return `
       <main class="verwaltung">
         <header class="leiste">
-          <h2>Verwaltung</h2>
+          <h2>${rolle === 'vertreter' ? `Vertretung <span class="marke">${esc(rolleName)}</span>` : 'Verwaltung'}</h2>
           <nav class="reiter">
             ${reiter.map(([k, t]) => `<button class="${k === aktiv ? 'an' : ''}" data-aktion="reiter" data-wert="${k}">${t}</button>`).join('')}
           </nav>
           <button class="zurueck" data-aktion="ruhe">Schließen ✕</button>
         </header>
         <section class="inhalt">${tokenHinweis()}${REITER[aktiv]()}</section>
+      </main>`;
+  },
+
+  einrichtung() {
+    const schritte = ['Namensliste', 'Sorten und Preise', 'PayPal', 'Sicherung', 'Fertig'];
+    const n = Math.min(Math.max(ansicht.schritt ?? 1, 1), schritte.length);
+    const e = zustand.einstellungen;
+    const weiter = (text = 'Weiter') => `<button class="gross" data-aktion="schritt" data-wert="${n + 1}">${text}</button>`;
+    const inhalt = {
+      1: `<h3>Wer trinkt mit?</h3>
+          <p class="leise">Die bisherige Strichliste einfügen: ein Name pro Zeile, „Vorname Nachname“ wie in der Mailadresse. Ausweise ordnest du danach zu (Verwaltung → Personen → Name).</p>
+          <form data-formular="import">
+            <textarea name="liste" rows="7" placeholder="Anna Schmidt&#10;Ben Müller&#10;…"></textarea>
+            <button class="knopf haupt">Einlesen</button>
+          </form>
+          <p>${zustand.personen.filter((p) => !p.gast).length} Personen angelegt.
+          ${L.gaesteKonto(zustand) ? ' Gästekonto vorhanden.' : ' <button class="knopf" data-aktion="gaeste-anlegen">Gästekonto anlegen</button> (für Besuch, optional)'}</p>`,
+      2: `<h3>Sorten und Preise</h3>
+          <p class="leise">Später jederzeit unter Verwaltung → Sorten änderbar.</p>
+          ${zustand.sorten.map((s) => `
+          <form class="reihe" data-formular="sorte-speichern" data-id="${s.id}">
+            <input name="name" value="${esc(s.name)}" required aria-label="Name">
+            <input name="preis" inputmode="decimal" value="${centEingabe(s.preisCent)}" required class="kurz" aria-label="Preis in Euro"><span>€</span>
+            <button class="knopf">Speichern</button>
+          </form>`).join('')}`,
+      3: `<h3>PayPal für die Monatsmail</h3>
+          <p class="leise">Der Name hinter paypal.me/. Die Mail enthält dann einen Link mit dem offenen Betrag.</p>
+          <form class="reihe" data-formular="paypal">
+            <span>paypal.me/</span><input name="paypal" value="${esc(e.paypalMe)}" autocapitalize="off">
+            <button class="knopf">Speichern</button>
+          </form>`,
+      4: `<h3>Nächtliche Sicherung</h3>
+          <p class="leise">Braucht das private GitHub-Repo und ein Token (Anleitung im README, Abschnitt 2). Kann auch später unter Verwaltung → Sicherung eingerichtet werden.</p>
+          <form data-formular="github">
+            <label>Privates Repo (besitzer/name)<input name="repo" value="${esc(e.repo)}" placeholder="konto/kaffeekasse-daten" autocapitalize="off"></label>
+            <input type="hidden" name="zweig" value="${esc(e.zweig || 'daten')}">
+            <label>Token<input name="token" type="password" placeholder="${geheim.token ? 'gesetzt – leer lassen zum Behalten' : 'github_pat_…'}" autocomplete="off"></label>
+            <label>Token gültig bis<input name="tokenAblauf" type="date" value="${esc(e.tokenAblauf ?? '')}"></label>
+            <button class="knopf">Speichern</button>
+          </form>`,
+      5: `<h3>Fertig eingerichtet</h3>
+          <ul class="haken-liste">
+            <li class="${zustand.personen.some((p) => !p.gast) ? 'ja' : ''}">Namensliste</li>
+            <li class="ja">Sorten und Preise</li>
+            <li class="${e.paypalMe ? 'ja' : ''}">PayPal</li>
+            <li class="${e.repo && geheim.token ? 'ja' : ''}">Sicherung</li>
+          </ul>
+          <p class="leise">Als Nächstes: Ausweise zuordnen (Personen → Name → Ausweis zuordnen), den Geheimschlüssel unter Sicherung im Passwortsafe ablegen und unter Maschine Bohnen, Milch und Pflegetermine eintragen. Die Verwaltung öffnet sich später mit langem Druck auf das Logo.</p>`,
+    }[n];
+    return `
+      <main class="verwaltung einrichtung">
+        <header class="leiste">
+          <h2>Einrichtung</h2>
+          <ol class="schritte">${schritte.map((name, i) => `<li class="${i + 1 === n ? 'an' : i + 1 < n ? 'fertig' : ''}">${name}</li>`).join('')}</ol>
+          <button class="zurueck" data-aktion="einrichtung-fertig">Überspringen</button>
+        </header>
+        <section class="inhalt"><div class="kasten assistent">${inhalt}</div></section>
+        <footer class="reihe assistent-fuss">
+          ${n > 1 ? `<button class="gross zweit" data-aktion="schritt" data-wert="${n - 1}">Zurück</button>` : '<span></span>'}
+          ${n < schritte.length ? `<span class="leise">Schritt ${n} von ${schritte.length}</span>${weiter(n === 4 ? 'Weiter (oder später)' : 'Weiter')}` : '<button class="gross" data-aktion="einrichtung-fertig">Zur Verwaltung</button>'}
+        </footer>
       </main>`;
   },
 
@@ -351,7 +453,7 @@ const ANSICHTEN = {
               ${p.aktiv
                 ? '<button class="knopf" data-aktion="deaktivieren">Austritt: deaktivieren</button>'
                 : '<button class="knopf" data-aktion="aktivieren">Wieder aktivieren</button>'}
-              <button class="knopf gefahr" data-aktion="loeschen">Endgültig löschen</button>
+              ${rolle === 'verwalter' ? '<button class="knopf gefahr" data-aktion="loeschen">Endgültig löschen</button>' : ''}
             </div>
             <p class="leise">Löschen geht nur bei Kontostand 0,00 €. Dabei werden auch die Monatszähler und Eingänge dieser Person entfernt.</p>
           </div>
@@ -370,7 +472,182 @@ const ANSICHTEN = {
   },
 };
 
+const ALLE_REITER = [
+  ['uebersicht', 'Übersicht'], ['personen', 'Personen'], ['sorten', 'Sorten'], ['maschine', 'Maschine'],
+  ['monate', 'Monate'], ['sicherung', 'Sicherung'], ['einstellungen', 'Einstellungen'],
+];
+const VERTRETER_REITER = new Set(['uebersicht', 'personen', 'maschine', 'monate']);
+
+// Was nur der Verwalter darf; geprüft bei jeder Aktion, nicht nur ausgeblendet.
+const NUR_VERWALTER = new Set([
+  'loeschen', 'punkt', 'ueberschreiben', 'sorte-umschalten', 'salz-zeigen', 'vertreter-entfernen', 'datei-sichern', 'jetzt-sichern',
+  'sorte-speichern', 'sorte-neu', 'github', 'salz', 'wiederherstellen', 'paypal', 'pin-aendern', 'grenzen', 'vertreter-neu',
+  'datei-wiederherstellen', 'ton',
+]);
+
+function erlaubt(schluessel, el) {
+  if (rolle === 'verwalter' || !rolle) return true;
+  if (schluessel === 'reiter') return VERTRETER_REITER.has(el.dataset.wert);
+  return !NUR_VERWALTER.has(schluessel);
+}
+
+function nichtErlaubt() {
+  meldung('Das darf nur der Verwalter.');
+}
+
+function erlaubteReiter() {
+  return ALLE_REITER.filter(([k]) => rolle === 'verwalter' || VERTRETER_REITER.has(k));
+}
+
+// Farben je Sorte im Diagramm, in fester Reihenfolge der Sorten (geprüft auf
+// Farbfehlsichtigkeit); ab der vierten Sorte zusammengefasst als „Andere“.
+const SORTEN_FARBEN = ['#1f5fae', '#6fa8e8', '#c8743a'];
+const ANDERE_FARBE = '#8a94a3';
+
+function kurzMonat(monat) {
+  return `${L.monatsName(monat).slice(0, 3)} ${monat.slice(2, 4)}`;
+}
+
+/** Gestapelte Säulen: Tassen je Monat und Sorte, dazu Legende und Tabelle. */
+function tassenDiagramm(k) {
+  if (!k.monate.length) return '<p class="leise">Noch keine Buchungen.</p>';
+  const reihen = zustand.sorten.slice(0, SORTEN_FARBEN.length).map((s, i) => ({ id: s.id, name: s.name, farbe: SORTEN_FARBEN[i] }));
+  const ids = new Set(reihen.map((r) => r.id));
+  const andere = (m) => Object.entries(m.proSorte).filter(([id]) => !ids.has(id)).reduce((a, [, n]) => a + n, 0);
+  if (k.monate.some((m) => andere(m) > 0)) reihen.push({ id: null, name: 'Andere', farbe: ANDERE_FARBE });
+  const wert = (m, r) => (r.id ? m.proSorte[r.id] ?? 0 : andere(m));
+  const max = Math.max(1, ...k.monate.map((m) => m.anzahl));
+  return `
+    <div class="legende">${reihen.map((r) => `<span><i style="background:${r.farbe}"></i>${esc(r.name)}</span>`).join('')}</div>
+    <div class="saeulen" role="img" aria-label="Tassen je Monat, Werte in der Tabelle darunter">
+      ${k.monate.map((m) => {
+        const tipp = `${m.name}${m.laufend ? ' (laufend)' : ''}: ${reihen.map((r) => `${r.name} ${wert(m, r)}`).join(', ')}, zusammen ${m.anzahl}`;
+        return `<div class="saeule ${m.laufend ? 'laufend' : ''}" title="${esc(tipp)}">
+          <span class="saeule-zahl">${m.anzahl}</span>
+          <div class="saeule-stapel" style="height:${(m.anzahl / max) * 100}%">
+            ${reihen.slice().reverse().filter((r) => wert(m, r)).map((r) => `<span style="flex:${wert(m, r)};background:${r.farbe}"></span>`).join('')}
+          </div>
+          <span class="saeule-monat">${esc(kurzMonat(m.monat))}</span>
+        </div>`;
+      }).join('')}
+    </div>
+    <details class="tabellenansicht"><summary>Als Tabelle</summary>
+      <table class="tabelle"><thead><tr><th>Monat</th>${reihen.map((r) => `<th class="zahl">${esc(r.name)}</th>`).join('')}<th class="zahl">Tassen</th><th class="zahl">Umsatz</th></tr></thead>
+      <tbody>${k.monate.slice().reverse().map((m) => `<tr><td>${esc(m.name)}</td>${reihen.map((r) => `<td class="zahl">${wert(m, r)}</td>`).join('')}<td class="zahl">${m.anzahl}</td><td class="zahl">${euro(m.betragCent)}</td></tr>`).join('')}</tbody></table>
+    </details>`;
+}
+
+/** Was zu tun ist: Grundlage für die Übersicht. */
+function zuTun(k) {
+  const punkte = [];
+  const e = zustand.einstellungen;
+  for (const a of L.pflegeStand(zustand, jetzt())) {
+    if (a.faellig) punkte.push(`<b>${esc(a.name)}</b> ist fällig${a.inTagen < 0 ? ` (seit ${-a.inTagen} Tagen)` : ''}. <button class="knopf" data-aktion="pflege-erledigt" data-id="${a.id}">Erledigt</button>`);
+    if (!a.bekannt) punkte.push(`${esc(a.name)}: Datum der letzten Durchführung unter <b>Maschine</b> eintragen, dann erinnert die Kasse rechtzeitig.`);
+  }
+  for (const v of L.vorratsLage(zustand, jetzt())) if (v.niedrig) punkte.push(`<b>${esc(v.name)}</b> fast leer: noch ${menge(v.bestand, v.einheit)}.`);
+  if (k.gesperrt.length) punkte.push(`${k.gesperrt.length} ${k.gesperrt.length === 1 ? 'Person ist' : 'Personen sind'} gesperrt: ${k.gesperrt.map((p) => esc(p.name)).join(', ')}.`);
+  if (k.ueberWarnGrenze.length) {
+    punkte.push(`${k.ueberWarnGrenze.length} ${k.ueberWarnGrenze.length === 1 ? 'Person liegt' : 'Personen liegen'} unter ${euro(e.warnGrenzeCent)}: ${k.ueberWarnGrenze.slice(0, 5).map((p) => `${esc(p.name)} ${euro(p.saldoCent)}`).join(', ')}${k.ueberWarnGrenze.length > 5 ? ' …' : ''}.`);
+  }
+  if (k.ohneAusweis) punkte.push(`${k.ohneAusweis} ${k.ohneAusweis === 1 ? 'Person hat' : 'Personen haben'} noch keinen Ausweis zugeordnet.`);
+  if (rolle === 'verwalter' && (!e.repo || !geheim.token)) punkte.push('Sicherung ist nicht eingerichtet (Reiter <b>Sicherung</b>).');
+  if (rolle === 'verwalter' && !e.paypalMe) punkte.push('PayPal-Name fehlt für die Monatsmail (Reiter <b>Einstellungen</b>).');
+  return punkte;
+}
+
+function menge(wert, einheit) {
+  if (wert === null) return '–';
+  const gross = wert >= 1000;
+  const zahl = gross ? (wert / 1000).toLocaleString('de-DE', { maximumFractionDigits: 1 }) : String(wert);
+  return `${zahl} ${gross ? (einheit === 'g' ? 'kg' : 'l') : einheit}`;
+}
+
 const REITER = {
+  uebersicht() {
+    const k = L.kennzahlen(zustand, jetzt());
+    const aktuell = k.monate.find((m) => m.laufend);
+    const punkte = zuTun(k);
+    const einkauf = L.einkaufsliste(zustand, jetzt());
+    const trend = k.trendProzent === null ? '' : `<span class="trend ${k.trendProzent >= 0 ? 'hoch' : 'runter'}">${k.trendProzent >= 0 ? '▲' : '▼'} ${Math.abs(k.trendProzent)} % je Tag ggü. Vormonat</span>`;
+    return `
+      <div class="kacheln">
+        <div class="kachel"><span>Offene Schulden</span><b class="${k.schuldenCent ? 'minus' : ''}">${euro(k.schuldenCent)}</b></div>
+        <div class="kachel"><span>Guthaben gesamt</span><b>${euro(k.guthabenCent)}</b></div>
+        <div class="kachel"><span>Tassen ${esc(L.monatsName(L.monatsSchluessel(jetzt())))}</span><b>${aktuell?.anzahl ?? 0}</b>${trend}</div>
+        ${k.gaesteCent === null ? '' : `<div class="kachel"><span>Gäste (Kaffee bewirtet)</span><b>${euro(k.gaesteCent)}</b></div>`}
+      </div>
+      <div class="spalten zwei">
+        <div class="kasten">
+          <h3>Zu tun</h3>
+          ${punkte.length ? `<ul class="zutun">${punkte.map((x) => `<li>${x}</li>`).join('')}</ul>` : '<p class="leise">Alles erledigt.</p>'}
+          ${einkauf.length ? `<h3>Einkaufsliste</h3><ul class="zutun">${einkauf.map((x) => `<li>${esc(x.name)}: ${x.packungen} × ${menge(x.packung, x.einheit)}</li>`).join('')}</ul>
+            <p class="leise">Reicht etwa 30 Tage, geschätzt aus dem Verbrauch der letzten Wochen.</p>` : ''}
+        </div>
+        <div class="kasten">
+          <h3>Tassen je Monat</h3>
+          ${tassenDiagramm(k)}
+        </div>
+      </div>`;
+  },
+
+  maschine() {
+    const vorrat = L.vorratsLage(zustand, jetzt());
+    const pflege = L.pflegeStand(zustand, jetzt());
+    return `
+      <div class="spalten">
+        ${vorrat.map((v) => `
+        <div class="kasten">
+          <h3>${esc(v.name)}</h3>
+          <p class="gross-zahl ${v.niedrig ? 'minus' : ''}">${v.verfolgt ? menge(v.bestand, v.einheit) : 'nicht erfasst'}</p>
+          <p class="leise">${v.verfolgt
+    ? (v.reichweiteTage === null ? 'Reichweite: noch kein Verbrauch.'
+      : v.reichweiteTage < 1 ? 'Reicht weniger als einen Tag.'
+        : `Reicht noch etwa ${v.reichweiteTage} ${v.reichweiteTage === 1 ? 'Tag' : 'Tage'}.`)
+    : 'Nach dem Einkauf die Menge eintragen; jede Tasse zieht dann ihren geschätzten Verbrauch ab.'}</p>
+          <form class="reihe" data-formular="vorrat-auffuellen" data-art="${v.art}">
+            <input name="menge" inputmode="numeric" pattern="[0-9]+" placeholder="${v.packung}" required class="kurz" aria-label="Menge in ${v.einheit}"><span>${v.einheit}</span>
+            <button class="knopf haupt">Aufgefüllt</button>
+          </form>
+          <form class="reihe" data-formular="vorrat-setzen" data-art="${v.art}">
+            <input name="menge" inputmode="numeric" pattern="[0-9]*" placeholder="gezählt" class="kurz" aria-label="Bestand in ${v.einheit}"><span>${v.einheit}</span>
+            <button class="knopf">Bestand setzen</button>
+          </form>
+          <form class="reihe" data-formular="vorrat-einstellen" data-art="${v.art}">
+            <label>Hinweis unter<input name="warn" inputmode="numeric" pattern="[0-9]+" value="${v.warnUnter}" class="kurz"></label>
+            <label>Packung<input name="packung" inputmode="numeric" pattern="[0-9]+" value="${v.packung}" class="kurz"></label>
+            <button class="knopf">Speichern</button>
+          </form>
+        </div>`).join('')}
+        <div class="kasten breit">
+          <h3>Pflege</h3>
+          ${pflege.map((a) => `
+          <form class="pflege" data-formular="pflege" data-id="${a.id}">
+            <div class="reihe"><b>${esc(a.name)}</b>
+              <span class="marke ${a.faellig ? 'warn' : ''}">${!a.bekannt ? 'Datum fehlt' : a.faellig ? 'fällig' : `in ${a.inTagen} Tagen`}</span></div>
+            <div class="reihe">
+              <label>alle<input name="tage" inputmode="numeric" pattern="[0-9]+" value="${a.alleTage}" class="kurz"> Tage</label>
+              <label>zuletzt<input name="zuletzt" type="date" value="${a.zuletzt ?? ''}"></label>
+              <button class="knopf">Speichern</button>
+              <button type="button" class="knopf haupt" data-aktion="pflege-erledigt" data-id="${a.id}">Heute erledigt</button>
+            </div>
+          </form>`).join('')}
+          <p class="leise">Ist etwas fällig, zeigt die Kasse es auf dem Ruhebildschirm; wer es erledigt, tippt darauf.</p>
+        </div>
+        <div class="kasten">
+          <h3>Verbrauch je Tasse</h3>
+          <p class="leise">Schätzwerte für Vorrat und Einkaufsliste.</p>
+          ${zustand.sorten.map((s) => `
+            <form class="reihe verbrauch" data-formular="verbrauch" data-id="${s.id}">
+              <b class="breit">${esc(s.name)}</b>
+              <label>Bohnen<span class="reihe"><input name="bohnen" inputmode="numeric" pattern="[0-9]+" value="${s.verbrauch?.bohnen ?? 0}" class="kurz"> g</span></label>
+              <label>Milch<span class="reihe"><input name="milch" inputmode="numeric" pattern="[0-9]+" value="${s.verbrauch?.milch ?? 0}" class="kurz"> ml</span></label>
+              <button class="knopf">Speichern</button>
+            </form>`).join('')}
+        </div>
+      </div>`;
+  },
+
   personen() {
     const alle = [...zustand.personen].sort((a, b) => a.name.localeCompare(b.name, 'de', { sensitivity: 'base' }));
     const schulden = L.schuldner(zustand).reduce((s, p) => s + p.saldoCent, 0);
@@ -544,6 +821,31 @@ const REITER = {
           </form>
         </div>
         <div class="kasten">
+          <h3>Kontostand: Hinweis und Sperre</h3>
+          <p class="leise">Unter der Hinweisgrenze sieht die Person nach dem Buchen „bitte bald ausgleichen“. Ab der Sperrgrenze ist Buchen gesperrt, bis ausgeglichen ist. Leer = aus. Das Gästekonto ist ausgenommen.</p>
+          <form data-formular="grenzen">
+            <div class="reihe">
+              <label>Hinweis unter<span class="reihe"><input name="warn" inputmode="decimal" value="${e.warnGrenzeCent === null ? '' : centEingabe(-e.warnGrenzeCent)}" class="kurz" placeholder="aus"> € Schulden</span></label>
+              <label>Sperre ab<span class="reihe"><input name="sperre" inputmode="decimal" value="${e.sperrGrenzeCent === null ? '' : centEingabe(-e.sperrGrenzeCent)}" class="kurz" placeholder="aus"> € Schulden</span></label>
+            </div>
+            <button class="knopf">Speichern</button>
+          </form>
+        </div>
+        <div class="kasten">
+          <h3>Ton beim Buchen</h3>
+          <label class="schalter"><input type="checkbox" data-aktion-wechsel="ton" ${e.ton ? 'checked' : ''}> Kurzer Ton als Bestätigung (und bei Fehlern ein tiefer Ton)</label>
+        </div>
+        <div class="kasten">
+          <h3>Vertretung</h3>
+          <p class="leise">Eigene PIN für die Urlaubsvertretung. Darf Guthaben buchen, Ausweise zuordnen, Personen anlegen und die Maschine pflegen, aber keine Preise, Sicherung oder Einstellungen ändern und niemanden endgültig löschen.</p>
+          ${e.vertreter.length ? `<ul class="liste">${e.vertreter.map((v) => `<li class="reihe"><span class="breit">${esc(v.name)}</span><button class="knopf" data-aktion="vertreter-entfernen" data-id="${v.id}">Entfernen</button></li>`).join('')}</ul>` : ''}
+          <form class="reihe" data-formular="vertreter-neu">
+            <input name="name" placeholder="Name" required maxlength="60">
+            <input name="pin" type="password" inputmode="numeric" pattern="[0-9]{4,8}" placeholder="PIN (4–8 Ziffern)" required>
+            <button class="knopf">Anlegen</button>
+          </form>
+        </div>
+        <div class="kasten">
           <h3>Über</h3>
           <p class="leise">Kaffeekasse ${esc(document.documentElement.dataset.version ?? '')}. Gespeichert werden nur Namen, Anzahl je Sorte und Monat, Kontostände und Eingänge mit Datum. Keine Uhrzeiten.</p>
         </div>
@@ -564,6 +866,23 @@ function tokenHinweis() {
   if (tage === null || tage > TOKEN_WARNUNG_TAGE) return '';
   const text = tage < 0 ? 'ist abgelaufen' : tage === 0 ? 'läuft heute ab' : `läuft in ${tage} Tagen ab`;
   return `<p class="hinweisleiste">Das GitHub-Token für die Sicherung ${text}. Neues Token anlegen und unter <b>Sicherung</b> eintragen.</p>`;
+}
+
+/** Betrag für ein Eingabefeld: 1000 → "10,00". */
+function centEingabe(cent) {
+  return (cent / 100).toFixed(2).replace('.', ',');
+}
+
+/** Hinweise für alle am Ruhebildschirm: fällige Pflege (antippbar) und knapper Vorrat. */
+function kioskHinweise() {
+  if (!zustand.einstellungen.pinHash) return '';
+  const pflege = L.pflegeStand(zustand, jetzt()).filter((a) => a.faellig);
+  const knapp = L.vorratsLage(zustand, jetzt()).filter((v) => v.niedrig);
+  if (!pflege.length && !knapp.length) return '';
+  return `<div class="kiosk-hinweise">
+    ${pflege.map((a) => `<button class="hinweis-knopf" data-aktion="pflege-kiosk" data-id="${a.id}">${t('pflegeFaellig', t(`pflege_${a.id}`))} · <b>${t('erledigt')}?</b></button>`).join('')}
+    ${knapp.map((v) => `<span class="hinweis-knopf still">${t('knapp', t(`vorrat_${v.art}`))}</span>`).join('')}
+  </div>`;
 }
 
 /** „Ohne Ausweis buchen“ geht nur, wenn jemand in der Namensliste steht. */
@@ -603,7 +922,8 @@ function personGewaehlt(personId) {
     meldung('Es ist keine Sorte eingerichtet.');
     return zurRuhe();
   }
-  if (sorten.length === 1) return buchenUndZeigen(personId, sorten[0].id);
+  if (L.buchungGesperrt(zustand, person)) ton('fehler');
+  else if (sorten.length === 1) return buchenUndZeigen(personId, sorten[0].id);
   zeige('sorte', { personId });
   zeitgeberSetzen(SORTE_TIMEOUT_MS, zurRuhe);
 }
@@ -614,6 +934,7 @@ async function buchenUndZeigen(personId, sorteId) {
   await speichern();
   if (vorher && L.monatsListe(zustand)[0] !== vorher) dringendSichern();
   rueckgaengigBeleg = beleg;
+  ton('ok');
   zeige('gebucht', { beleg });
   zeitgeberSetzen(RUECKGAENGIG_MS, zurRuhe);
 }
@@ -646,6 +967,7 @@ async function karteGelesen(uid) {
   if (['verwaltung', 'personDetail', 'pin'].includes(ansicht.name)) return;
   const person = L.personZuKarte(zustand, hash);
   if (!person) {
+    ton('fehler');
     zeige('unbekannt');
     zeitgeberSetzen(HINWEIS_MS, zurRuhe);
     return;
@@ -674,12 +996,25 @@ async function pinPruefen() {
     e.pinSalz = neuesSalz();
     e.pinHash = await pinHash(eingabe, e.pinSalz);
     await speichern();
-    return zeige('verwaltung', { reiter: 'personen' });
+    rolle = 'verwalter';
+    // Erster Start: Einrichtung Schritt für Schritt.
+    if (zustand.personen.length === 0) return zeige('einrichtung', { schritt: 1 });
+    return zeige('verwaltung', { reiter: 'uebersicht' });
   }
   if ((await pinHash(eingabe, e.pinSalz)) === e.pinHash) {
     protokoll.pinFehlversuche = 0;
     await protokollSpeichern();
-    return zeige('verwaltung', { reiter: 'personen' });
+    rolle = 'verwalter';
+    return zeige('verwaltung', { reiter: 'uebersicht' });
+  }
+  for (const v of e.vertreter ?? []) {
+    if ((await pinHash(eingabe, v.pinSalz)) === v.pinHash) {
+      protokoll.pinFehlversuche = 0;
+      await protokollSpeichern();
+      rolle = 'vertreter';
+      rolleName = v.name;
+      return zeige('verwaltung', { reiter: 'uebersicht' });
+    }
   }
   // Fehlversuche werden gespeichert, damit ein Neuladen die Sperre nicht aufhebt.
   protokoll.pinFehlversuche = (protokoll.pinFehlversuche ?? 0) + 1;
@@ -882,6 +1217,31 @@ const KLICKS = {
     meldung('Gästekonto angelegt. Es steht in der Namensliste ganz vorn.', 'ok');
     zeichnen();
   },
+  einrichten: () => verwaltungOeffnen(),
+  schritt: (el) => zeige('einrichtung', { schritt: Number(el.dataset.wert) }),
+  'einrichtung-fertig': () => zeige('verwaltung', { reiter: 'uebersicht' }),
+  'pflege-erledigt': async (el) => {
+    L.pflegeErledigt(zustand, el.dataset.id, jetzt());
+    await verwaltungGeaendert();
+    meldung('Als erledigt eingetragen.', 'ok');
+    zeichnen();
+  },
+  'pflege-kiosk': async (el) => {
+    const name = t(`pflege_${el.dataset.id}`);
+    if (!(await frage(t('pflegeErledigtFrage', name), { ja: t('erledigt'), nein: t('abbrechen') }))) return;
+    L.pflegeErledigt(zustand, el.dataset.id, jetzt());
+    await speichern();
+    ton('ok');
+    zeichnen();
+  },
+  'vertreter-entfernen': async (el) => {
+    const v = zustand.einstellungen.vertreter.find((x) => x.id === el.dataset.id);
+    if (!v || !(await frage(`Vertretung „${v.name}“ entfernen? Die PIN gilt dann nicht mehr.`, { ja: 'Entfernen', gefahr: true }))) return;
+    L.vertreterEntfernen(zustand, v.id);
+    await verwaltungGeaendert();
+    meldung('Vertretung entfernt.', 'ok');
+    zeichnen();
+  },
   'konten-csv': () => herunterladen(`kaffeekasse-konten-${L.tagesSchluessel(jetzt())}.csv`, `\uFEFF${L.kontenAlsCsv(zustand, jetzt())}`, 'text/csv'),
   punkt: async (el) => {
     const m = el.dataset.wert;
@@ -965,6 +1325,56 @@ const FORMULARE = {
     await verwaltungGeaendert();
     meldung('Gespeichert.', 'ok');
   },
+  grenzen: async (f) => {
+    const lesen = (feld) => (feld.value.trim() === '' ? null : -Math.abs(L.euroZuCent(feld.value)));
+    L.grenzenSetzen(zustand, { warnGrenzeCent: lesen(f.warn), sperrGrenzeCent: lesen(f.sperre) });
+    await verwaltungGeaendert();
+    meldung('Grenzen gespeichert.', 'ok');
+    zeichnen();
+  },
+  'vertreter-neu': async (f) => {
+    if (!/^\d{4,8}$/.test(f.pin.value)) throw new L.KassenFehler('Die PIN braucht 4 bis 8 Ziffern.');
+    const e = zustand.einstellungen;
+    const vergeben = [(await pinHash(f.pin.value, e.pinSalz)) === e.pinHash];
+    for (const v of e.vertreter) vergeben.push((await pinHash(f.pin.value, v.pinSalz)) === v.pinHash);
+    if (vergeben.some(Boolean)) throw new L.KassenFehler('Diese PIN ist schon vergeben. Bitte eine andere wählen.');
+    const salz = neuesSalz();
+    L.vertreterAnlegen(zustand, f.name.value, await pinHash(f.pin.value, salz), salz);
+    await verwaltungGeaendert();
+    meldung('Vertretung angelegt.', 'ok');
+    zeichnen();
+  },
+  'vorrat-auffuellen': async (f) => {
+    L.vorratAuffuellen(zustand, f.dataset.art, Number(f.menge.value));
+    await verwaltungGeaendert();
+    meldung('Vorrat aufgefüllt.', 'ok');
+    zeichnen();
+  },
+  'vorrat-setzen': async (f) => {
+    const wert = f.menge.value.trim();
+    L.vorratSetzen(zustand, f.dataset.art, wert === '' ? null : Number(wert));
+    await verwaltungGeaendert();
+    meldung(wert === '' ? 'Vorrat wird nicht mehr erfasst.' : 'Bestand gesetzt.', 'ok');
+    zeichnen();
+  },
+  'vorrat-einstellen': async (f) => {
+    L.vorratEinstellen(zustand, f.dataset.art, { warnUnter: Number(f.warn.value), packung: Number(f.packung.value) });
+    await verwaltungGeaendert();
+    meldung('Gespeichert.', 'ok');
+    zeichnen();
+  },
+  verbrauch: async (f) => {
+    L.sorteVerbrauchSetzen(zustand, f.dataset.id, { bohnen: Number(f.bohnen.value), milch: Number(f.milch.value) });
+    await verwaltungGeaendert();
+    meldung('Verbrauch gespeichert.', 'ok');
+    zeichnen();
+  },
+  pflege: async (f) => {
+    L.pflegeEinstellen(zustand, f.dataset.id, { alleTage: Number(f.tage.value), zuletzt: f.zuletzt.value || null });
+    await verwaltungGeaendert();
+    meldung('Gespeichert.', 'ok');
+    zeichnen();
+  },
   'pin-aendern': async (f) => {
     if (!/^\d{4,8}$/.test(f.pin.value)) throw new L.KassenFehler('Die PIN braucht 4 bis 8 Ziffern.');
     zustand.einstellungen.pinSalz = neuesSalz();
@@ -982,6 +1392,11 @@ const WECHSEL = {
     meldung(el.value === 'en' ? 'Sprache: Englisch.' : 'Sprache: Deutsch.', 'ok');
   },
   monat: (el) => zeige('verwaltung', { reiter: 'monate', monat: el.value }),
+  ton: async (el) => {
+    zustand.einstellungen.ton = el.checked;
+    await verwaltungGeaendert();
+    if (el.checked) ton('ok');
+  },
   'datei-wiederherstellen': async (el) => {
     const datei = el.files?.[0];
     if (!datei) return;
@@ -997,7 +1412,7 @@ function aktivitaet() {
   aktivitaet.dimmer = setTimeout(() => {
     if (ansicht.name === 'ruhe') document.body.classList.add('gedimmt');
   }, DIMMEN_MS);
-  if (['verwaltung', 'personDetail', 'zuordnen', 'pin'].includes(ansicht.name)) {
+  if (['verwaltung', 'personDetail', 'zuordnen', 'pin', 'einrichtung'].includes(ansicht.name)) {
     zeitgeberSetzen(VERWALTUNG_TIMEOUT_MS, zurRuhe);
   }
 }
@@ -1014,11 +1429,13 @@ function ereignisseVerbinden() {
     if (!WIEDERHOLBAR.has(el.dataset.aktion) && schluessel === letzterKlick.schluessel && zeit - letzterKlick.zeit < KLICK_SPERRE_MS) return;
     letzterKlick = { schluessel, zeit };
     const fn = KLICKS[el.dataset.aktion];
+    if (fn && !erlaubt(el.dataset.aktion, el)) return nichtErlaubt();
     if (fn) aktion(() => fn(el));
   });
   app.addEventListener('submit', (ev) => {
     ev.preventDefault();
     const fn = FORMULARE[ev.target.dataset.formular];
+    if (fn && !erlaubt(ev.target.dataset.formular, ev.target)) return nichtErlaubt();
     if (fn) aktion(() => fn(ev.target, ev.submitter));
   });
   // Suchfeld filtert Tabellenzeilen direkt, ohne neu zu zeichnen (Fokus bleibt).
@@ -1032,6 +1449,7 @@ function ereignisseVerbinden() {
   });
   app.addEventListener('change', (ev) => {
     const fn = WECHSEL[ev.target.dataset.aktionWechsel];
+    if (fn && !erlaubt(ev.target.dataset.aktionWechsel, ev.target)) return nichtErlaubt();
     if (fn) aktion(() => fn(ev.target));
   });
 
