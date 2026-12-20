@@ -6,7 +6,7 @@
 // entsteht keine Git-Historie, aus der sich ablesen ließe, wer wann Kaffee
 // getrunken hat. Der Zweig "main" (README, Mail-Action) wird nie angefasst.
 
-import { KassenFehler, ZUSTANDS_VERSION, monatAlsCsv, monatsName } from './logik.js';
+import { KassenFehler, ZUSTANDS_VERSION, monatAlsCsv, monatsName, zustandAktualisieren } from './logik.js';
 
 const API = 'https://api.github.com';
 
@@ -18,6 +18,7 @@ Dieser Zweig wird vom Tablet an der Kaffeemaschine automatisch überschrieben
 - \`stand.json\`: kompletter Stand (Personen, Sorten, Kontostände, Monatszähler, Zahlungen).
   Ausweise nur als Hash. Kein Token, keine Uhrzeiten.
 - \`monate/JJJJ-MM.json\` und \`.csv\`: abgeschlossene Monate (Grundlage der Monatsmail).
+- \`stand.json\` enthält außerdem bis zu drei Wiederherstellungspunkte (Stand am Monatsanfang).
 `;
 
 /** Erzeugt alle Dateien der Sicherung: { pfad: inhalt }. */
@@ -40,14 +41,19 @@ export function monatsDatei(zustand, monat) {
   const personen = [];
   for (const person of zustand.personen) {
     const proSorte = daten.striche[person.id] ?? {};
+    const eingaenge = zustand.zahlungen
+      .filter((z) => z.personId === person.id && z.datum.startsWith(monat))
+      .map((z) => ({ datum: z.datum, betragCent: z.betragCent }));
     const posten = Object.entries(proSorte).map(([sorteId, z]) => ({
       sorte: zustand.sorten.find((s) => s.id === sorteId)?.name ?? sorteId,
       anzahl: z.anzahl,
       betragCent: z.betragCent,
     }));
     const verbrauchCent = posten.reduce((s, p) => s + p.betragCent, 0);
-    if (posten.length === 0 && person.saldoCent >= 0) continue;
-    personen.push({ name: person.name, aktiv: person.aktiv, posten, verbrauchCent, saldoCent: person.saldoCent });
+    if (posten.length === 0 && eingaenge.length === 0 && person.saldoCent >= 0) continue;
+    personen.push({
+      name: person.name, aktiv: person.aktiv, gast: Boolean(person.gast), sprache: person.sprache ?? 'de', posten, verbrauchCent, eingaenge, saldoCent: person.saldoCent,
+    });
   }
   return { monat, monatsName: monatsName(monat), paypalMe: zustand.einstellungen.paypalMe, personen };
 }
@@ -72,7 +78,7 @@ export function zustandAusSicherung(text) {
     }
   }
   const { gesichertAm, ...zustand } = daten;
-  return zustand;
+  return zustandAktualisieren(zustand);
 }
 
 // ---------------------------------------------------------------- GitHub
@@ -113,11 +119,29 @@ async function fehlerText(antwort) {
  * Schreibt die Dateien als Commit ohne Vorgänger auf den Zweig und ersetzt ihn.
  * `fetchFn` ist austauschbar, damit sich das ohne Netz testen lässt.
  */
-export async function nachGithubSichern({ repo, zweig = 'daten', token, dateien, fetchFn = globalThis.fetch }) {
+export class FremdeKasseFehler extends KassenFehler {}
+
+/**
+ * Schreibt die Dateien als Commit ohne Vorgänger auf den Zweig und ersetzt ihn.
+ * Vorher wird geprüft, ob die vorhandene Sicherung von derselben Kasse stammt
+ * (kassenId). Sonst würde z. B. ein frisch eingerichtetes Tablet die einzige
+ * Sicherung mit einem leeren Stand überschreiben. `erzwingen` übergeht das.
+ */
+export async function nachGithubSichern({ repo, zweig = 'daten', token, dateien, kassenId, erzwingen = false, fetchFn = globalThis.fetch }) {
   if (!token) throw new KassenFehler('Kein GitHub-Token hinterlegt.');
   if (zweig === 'main' || zweig === 'master') throw new KassenFehler('Bitte einen eigenen Zweig für die Daten verwenden, nicht main.');
   const { besitzer, name } = repoTeile(repo);
   const basis = `/repos/${besitzer}/${name}`;
+
+  if (!erzwingen) {
+    const vorhanden = await vorhandeneSicherung({ besitzer, name, zweig, token, fetchFn });
+    if (vorhanden?.kassenId && vorhanden.kassenId !== kassenId) {
+      throw new FremdeKasseFehler(
+        `Im Repo liegt die Sicherung einer anderen Kasse (gesichert am ${vorhanden.gesichertAm ?? '?'}, `
+        + `${vorhanden.personen?.length ?? '?'} Personen). Bitte erst wiederherstellen oder bewusst überschreiben.`,
+      );
+    }
+  }
 
   const baumAntwort = await anfrage(fetchFn, token, 'POST', `${basis}/git/trees`, {
     tree: Object.entries(dateien).map(([path, content]) => ({ path, mode: '100644', type: 'blob', content })),
@@ -146,6 +170,20 @@ export async function nachGithubSichern({ repo, zweig = 'daten', token, dateien,
   }
   if (!refAntwort.ok) throw new KassenFehler(await fehlerText(refAntwort));
   return { commit: commit.sha };
+}
+
+async function vorhandeneSicherung({ besitzer, name, zweig, token, fetchFn }) {
+  const antwort = await fetchFn(
+    `${API}/repos/${besitzer}/${name}/contents/stand.json?ref=${encodeURIComponent(zweig)}`,
+    { headers: { Accept: 'application/vnd.github.raw+json', Authorization: `Bearer ${token}`, 'X-GitHub-Api-Version': '2022-11-28' } },
+  );
+  if (antwort.status === 404) return null; // noch keine Sicherung (oder Zweig fehlt)
+  if (!antwort.ok) throw new KassenFehler(await fehlerText(antwort));
+  try {
+    return JSON.parse(await antwort.text());
+  } catch {
+    return null;
+  }
 }
 
 /** Lädt stand.json vom Daten-Zweig und gibt den geprüften Zustand zurück. */

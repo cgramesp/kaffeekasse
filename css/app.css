@@ -69,6 +69,11 @@ button:disabled { opacity: .5; cursor: default; }
 }
 .zurueck:active { background: var(--marine-hell); }
 .saldo { font-size: 20px; font-weight: 600; padding: 12px 18px; border-radius: 12px; background: var(--flaeche); box-shadow: inset 0 0 0 1.5px var(--linie); font-variant-numeric: tabular-nums; }
+/* Sprachumschalter DE/EN: kleines Segment, aktive Sprache gefüllt */
+.sprachen { display: inline-flex; padding: 4px; gap: 4px; border-radius: 12px; background: var(--flaeche); box-shadow: inset 0 0 0 1.5px var(--linie); flex: none; }
+.sprachen button { min-width: 56px; min-height: 48px; border-radius: 9px; font-size: 17px; font-weight: 600; letter-spacing: .04em; color: var(--marine); }
+.sprachen button.an { background: var(--marine); color: #fff; }
+.gross:disabled { box-shadow: inset 0 0 0 2px var(--linie); color: var(--leise); }
 .minus { color: var(--rot); }
 .plus { color: var(--gruen); }
 
@@ -114,6 +119,7 @@ body.gedimmt #app { filter: brightness(.3); transition: filter 2s; }
 }
 .name b { font-weight: 600; }
 .name:active { background: var(--marine-hell); }
+.name.gast { background: var(--marine-hell); box-shadow: inset 0 0 0 1.5px var(--linie); color: var(--marine); }
 
 /* ---------- Sortenwahl */
 .sorte .leiste h2 { font-size: 34px; }
@@ -207,6 +213,10 @@ form.gestapelt input { flex-basis: 100% !important; }
 .liste { margin: 0; padding-left: 18px; color: var(--leise); }
 .geheimnis { font-family: ui-monospace, "Roboto Mono", monospace; font-size: 17px; background: var(--hintergrund); padding: 12px; border-radius: 8px; word-break: break-all; }
 .fehlertext { color: var(--rot); }
+.hinweisleiste { margin: 0 0 16px; padding: 12px 16px; border-radius: 10px; background: var(--warn-flaeche); color: var(--warn-text); }
+.tabelle.eingaenge td { padding-top: 4px; padding-bottom: 4px; }
+.tabelle.eingaenge td.zahl { white-space: nowrap; }
+label.sprachwahl { margin-top: 12px; align-items: flex-start; }
 .nur-druck { display: none; }
 
 /* ---------- Meldungen und Rückfragen */

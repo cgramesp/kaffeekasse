@@ -3,7 +3,8 @@
 
 import * as L from './logik.js';
 import { KartenLeser, kartenHash, neuesSalz, pinHash } from './karte.js';
-import { sicherungsDateien, nachGithubSichern, vonGithubLaden, zustandAusSicherung, sicherungFaellig } from './sicherung.js';
+import { text as uebersetzt, SPRACHEN } from './sprache.js';
+import { sicherungsDateien, nachGithubSichern, vonGithubLaden, zustandAusSicherung, sicherungFaellig, FremdeKasseFehler } from './sicherung.js';
 import * as speicher from './speicher.js';
 
 const RUECKGAENGIG_MS = 5000;
@@ -13,6 +14,10 @@ const HINWEIS_MS = 8000;
 const VERWALTUNG_TIMEOUT_MS = 2 * 60 * 1000;
 const DIMMEN_MS = 60 * 1000;
 const WARNUNG_SICHERUNG_TAGE = 3;
+const TOKEN_WARNUNG_TAGE = 30;       // Verwaltung erinnert so lange vor Ablauf
+const TOKEN_WARNUNG_KASSE_TAGE = 7;  // Ruhebildschirm warnt so lange vor Ablauf
+const KLICK_SPERRE_MS = 400;         // nach einem Ansichtswechsel: Doppeltipp ins Leere laufen lassen
+const GLEICHE_KARTE_MS = 3000;       // dieselbe Karte so lange nicht erneut auswerten
 
 // Uhr austauschbar, damit sich Monatswechsel im Browser prüfen lassen (?jetzt=2027-01-01T08:00).
 const uhrVersatz = (() => {
@@ -25,13 +30,31 @@ const app = document.getElementById('app');
 
 let zustand;
 let geheim;      // { token, salz }
-let protokoll;   // { letzteErfolgreich, letzterVersuch, letzterFehler, dringend }
+let protokoll;   // { letzteErfolgreich, letzterVersuch, letzterFehler, dringend, fremdeKasse, pinFehlversuche, pinGesperrtBis }
 let ansicht = { name: 'ruhe' };
 let zeitgeber = null;
 let rueckgaengigBeleg = null;
 let sicherungLaeuft = false;
-let pinFehlversuche = 0;
-let pinGesperrtBis = 0;
+let beschaeftigt = false;   // eine Aktion läuft: weitere Tipps ignorieren (kein Doppelbuchen)
+let ansichtSeit = 0;        // Zeitpunkt des letzten Ansichtswechsels
+let letzteKarte = { hash: null, zeit: 0 };
+let letzterKlick = { schluessel: null, zeit: 0 };
+let sprache = 'de'; // Sprache der Kassen-Bildschirme; zurück auf Deutsch am Ruhebildschirm nach jedem Vorgang
+
+/** Text der Kassen-Bildschirme in der aktuellen Sprache. */
+const t = (schluessel, ...werte) => uebersetzt(sprache, schluessel, ...werte);
+
+function spracheSetzen(neu) {
+  sprache = SPRACHEN.includes(neu) ? neu : 'de';
+  document.documentElement.lang = sprache;
+}
+
+/** Umschalter DE/EN; die aktive Sprache ist hervorgehoben. */
+function sprachUmschalter() {
+  return `<div class="sprachen" role="group" aria-label="${t('umschalter')}">${SPRACHEN.map((s) =>
+    `<button data-aktion="sprache" data-wert="${s}" class="${s === sprache ? 'an' : ''}" aria-pressed="${s === sprache}" lang="${s}">${s.toUpperCase()}</button>`).join('')}</div>`;
+}
+const WIEDERHOLBAR = new Set(['ziffer', 'ziffer-loeschen']); // PIN-Ziffern dürfen sich wiederholen
 
 // ---------------------------------------------------------------- Hilfen
 
@@ -65,16 +88,21 @@ function zeitgeberSetzen(ms, fn) {
 
 function zeige(name, daten = {}) {
   ansicht = { name, ...daten };
+  ansichtSeit = performance.now();
+  app.dataset.ansichtSeit = Math.round(ansichtSeit); // für die Oberflächentests
   zeichnen();
 }
 
 function zurRuhe() {
   rueckgaengigBeleg = null;
   zeitgeberSetzen(0);
+  spracheSetzen('de');
   zeige('ruhe');
 }
 
 function meldung(text, art = 'fehler') {
+  // Immer nur eine Meldung: die neue ersetzt die alte, statt sie zu überdecken.
+  for (const alt of document.querySelectorAll('.meldung')) alt.remove();
   const el = document.createElement('div');
   el.className = `meldung ${art}`;
   el.textContent = text;
@@ -101,7 +129,13 @@ function frage(text, { ja = 'Ja', nein = 'Abbrechen', gefahr = false } = {}) {
   });
 }
 
+/**
+ * Führt eine Aktion aus und fängt Fehler ab. Solange sie läuft, werden weitere
+ * Aktionen verworfen: Ein Doppeltipp bucht nicht doppelt.
+ */
 async function aktion(fn) {
+  if (beschaeftigt) return;
+  beschaeftigt = true;
   try {
     await fn();
   } catch (fehler) {
@@ -110,6 +144,8 @@ async function aktion(fn) {
       console.error(fehler);
       meldung(`Unerwarteter Fehler: ${fehler.message}`);
     }
+  } finally {
+    beschaeftigt = false;
   }
 }
 
@@ -117,17 +153,17 @@ async function aktion(fn) {
 
 const ANSICHTEN = {
   ruhe() {
-    const ohnePersonen = L.aktivePersonen(zustand).length === 0;
+    const ohnePersonen = !namenslisteMoeglich();
     return `
       <main class="ruhe">
-        <header class="kopf"><div class="logo" data-lang="verwaltung" aria-label="Kaffeekasse">${ICO.tasse}<span>Kaffeekasse</span></div>${sicherungsWarnung()}</header>
+        <header class="kopf"><div class="logo" data-lang="verwaltung" aria-label="Kaffeekasse">${ICO.tasse}<span>Kaffeekasse</span></div>${sicherungsWarnung()}${sprachUmschalter()}</header>
         <section class="ruhe-mitte">
           <div class="karte-symbol" aria-hidden="true"><span></span></div>
-          <h1>Ausweis vorhalten</h1>
-          <p class="leise">Ausweis kurz an den Leser halten, dann Sorte wählen.</p>
+          <h1>${t('ausweisVorhalten')}</h1>
+          <p class="leise">${t('ausweisHinweis')}</p>
         </section>
-        <button class="gross zweit" data-aktion="namen">Ohne Ausweis buchen</button>
-        ${ohnePersonen ? '<p class="hinweis">Noch keine Personen angelegt. Zum Einrichten das Logo oben 3 Sekunden gedrückt halten.</p>' : ''}
+        <button class="gross zweit" data-aktion="namen" ${ohnePersonen ? 'disabled' : ''}>${t('ohneAusweis')}</button>
+        ${ohnePersonen ? `<p class="hinweis">${t('nochNiemand')}</p>` : ''}
       </main>`;
   },
 
@@ -136,17 +172,20 @@ const ANSICHTEN = {
     const buchstaben = [...new Set(personen.map((p) => L.anfangsbuchstabe(p.name)))];
     const aktiv = ansicht.buchstabe && buchstaben.includes(ansicht.buchstabe) ? ansicht.buchstabe : null;
     const sichtbar = aktiv ? personen.filter((p) => L.anfangsbuchstabe(p.name) === aktiv) : personen;
+    const gaeste = L.gaesteKonto(zustand);
     return `
       <main class="namen">
         <header class="leiste">
-          <button class="zurueck" data-aktion="ruhe">${ICO.links} Zurück</button>
-          <h2>Wer bist du?</h2>
+          <button class="zurueck" data-aktion="ruhe">${ICO.links} ${t('zurueck')}</button>
+          <h2>${t('werBistDu')}</h2>
+          ${sprachUmschalter()}
         </header>
         <nav class="buchstaben">
-          <button class="alle ${aktiv ? '' : 'an'}" data-aktion="buchstabe" data-wert="">Alle</button>
+          <button class="alle ${aktiv ? '' : 'an'}" data-aktion="buchstabe" data-wert="">${t('alle')}</button>
           ${buchstaben.map((b) => `<button class="${b === aktiv ? 'an' : ''}" data-aktion="buchstabe" data-wert="${esc(b)}">${esc(b)}</button>`).join('')}
         </nav>
         <section class="namensgitter">
+          ${gaeste && !aktiv ? `<button class="name gast" data-aktion="person" data-id="${gaeste.id}">${t('gastKachel')}</button>` : ''}
           ${sichtbar.map((p) => `<button class="name" data-aktion="person" data-id="${p.id}"><b>${esc(vorname(p.name))}</b> ${esc(p.name.split(' ').slice(1).join(' '))}</button>`).join('')}
         </section>
       </main>`;
@@ -158,9 +197,10 @@ const ANSICHTEN = {
     return `
       <main class="sorte">
         <header class="leiste">
-          <button class="zurueck" data-aktion="ruhe">${ICO.links} Abbrechen</button>
-          <h2>Hallo ${esc(vorname(person.name))}!</h2>
-          <span class="saldo ${saldoKlasse(person.saldoCent)}">Kontostand ${euro(person.saldoCent)}</span>
+          <button class="zurueck" data-aktion="ruhe">${ICO.links} ${t('abbrechen')}</button>
+          <h2>${person.gast ? t('kaffeeFuerGaeste') : t('hallo', esc(vorname(person.name)))}</h2>
+          ${person.gast ? '' : `<span class="saldo ${saldoKlasse(person.saldoCent)}">${t('kontostand')} ${euro(person.saldoCent)}</span>`}
+          ${sprachUmschalter()}
         </header>
         <section class="sortengitter n${Math.min(sorten.length, 6)}">
           ${sorten.map((s) => `
@@ -181,12 +221,12 @@ const ANSICHTEN = {
     return `
       <main class="gebucht">
         <div class="haken">${ICO.haken}</div>
-        <h1>1 × ${esc(sorte.name)} gebucht</h1>
-        <p class="betrag">${esc(person.name)} · ${euro(b.betragCent)}</p>
-        <p class="saldo-gross ${saldoKlasse(person.saldoCent)}">Dein Kontostand: <strong>${euro(person.saldoCent)}</strong></p>
-        ${person.saldoCent < 0 ? '<p class="leise">Ausgleich per PayPal. Die Zahlungsaufforderung kommt Anfang nächsten Monats per Mail.</p>' : ''}
-        <button class="gross zweit rueckgaengig" data-aktion="rueckgaengig">${ICO.zurueck} Rückgängig</button>
-        <p class="auto-zu">Schließt automatisch nach ${RUECKGAENGIG_MS / 1000} Sekunden</p>
+        <h1>${t('gebucht', esc(sorte.name))}</h1>
+        <p class="betrag">${person.gast ? t('aufGaestekonto') : esc(person.name)} · ${euro(b.betragCent)}</p>
+        ${person.gast ? '' : `<p class="saldo-gross ${saldoKlasse(person.saldoCent)}">${t('deinKontostand')} <strong>${euro(person.saldoCent)}</strong></p>`}
+        ${person.saldoCent < 0 && !person.gast ? `<p class="leise">${t('paypalHinweis')}</p>` : ''}
+        <button class="gross zweit rueckgaengig" data-aktion="rueckgaengig">${ICO.zurueck} ${t('rueckgaengig')}</button>
+        <p class="auto-zu">${t('schliesstNach', RUECKGAENGIG_MS / 1000)}</p>
         <div class="ablauf" style="--dauer:${RUECKGAENGIG_MS}ms"></div>
       </main>`;
   },
@@ -195,8 +235,8 @@ const ANSICHTEN = {
     return `
       <main class="gebucht zurueck-genommen">
         <div class="haken">${ICO.zurueck}</div>
-        <h1>Buchung zurückgenommen</h1>
-        <p class="saldo-gross ${saldoKlasse(ansicht.saldoCent)}">Dein Kontostand: <strong>${euro(ansicht.saldoCent)}</strong></p>
+        <h1>${t('zurueckgenommen')}</h1>
+        <p class="saldo-gross ${saldoKlasse(ansicht.saldoCent)}">${t('deinKontostand')} <strong>${euro(ansicht.saldoCent)}</strong></p>
       </main>`;
   },
 
@@ -204,11 +244,11 @@ const ANSICHTEN = {
     return `
       <main class="unbekannt">
         <div class="haken warnung">${ICO.frage}</div>
-        <h1>Dieser Ausweis ist noch nicht zugeordnet</h1>
-        <p>Bitte beim Verwalter melden. Bis dahin kannst du über die Namensliste buchen.</p>
+        <h1>${t('unbekannteKarte')}</h1>
+        <p>${t('unbekannteKarteHinweis')}</p>
         <div class="knoepfe">
-          <button class="gross" data-aktion="namen">Trotzdem buchen</button>
-          <button class="gross zweit" data-aktion="ruhe">Abbrechen</button>
+          <button class="gross" data-aktion="namen" ${namenslisteMoeglich() ? '' : 'disabled'}>${t('trotzdemBuchen')}</button>
+          <button class="gross zweit" data-aktion="ruhe">${t('abbrechen')}</button>
         </div>
         <div class="ablauf" style="--dauer:${HINWEIS_MS}ms"></div>
       </main>`;
@@ -217,7 +257,7 @@ const ANSICHTEN = {
   pin() {
     const neu = !zustand.einstellungen.pinHash;
     const titel = neu ? (ansicht.ersteEingabe ? 'PIN wiederholen' : 'Neue Verwalter-PIN festlegen') : 'Verwalter-PIN';
-    const gesperrt = pinGesperrtBis > Date.now();
+    const gesperrt = (protokoll.pinGesperrtBis ?? 0) > Date.now();
     return `
       <main class="pin">
         <header class="leiste">
@@ -226,7 +266,7 @@ const ANSICHTEN = {
         </header>
         <div class="pin-anzeige" aria-label="${ansicht.eingabe.length} Ziffern">${Array.from({ length: Math.max(4, ansicht.eingabe.length) }, (_, i) => `<i class="${i < ansicht.eingabe.length ? 'voll' : ''}"></i>`).join('')}</div>
         ${neu ? '<p class="leise">4 bis 8 Ziffern</p>' : ''}
-        ${gesperrt ? `<p class="hinweis">Zu viele Fehlversuche. Bitte ${Math.ceil((pinGesperrtBis - Date.now()) / 1000)} Sekunden warten.</p>` : ''}
+        ${gesperrt ? `<p class="hinweis">Zu viele Fehlversuche. Bitte ${Math.ceil((protokoll.pinGesperrtBis - Date.now()) / 1000)} Sekunden warten.</p>` : ''}
         <section class="ziffern">
           ${[1, 2, 3, 4, 5, 6, 7, 8, 9].map((z) => `<button data-aktion="ziffer" data-wert="${z}">${z}</button>`).join('')}
           <button data-aktion="ziffer-loeschen">⌫</button>
@@ -250,7 +290,7 @@ const ANSICHTEN = {
           </nav>
           <button class="zurueck" data-aktion="ruhe">Schließen ✕</button>
         </header>
-        <section class="inhalt">${REITER[aktiv]()}</section>
+        <section class="inhalt">${tokenHinweis()}${REITER[aktiv]()}</section>
       </main>`;
   },
 
@@ -263,13 +303,13 @@ const ANSICHTEN = {
       <main class="verwaltung">
         <header class="leiste">
           <button class="zurueck" data-aktion="reiter" data-wert="personen">${ICO.links} Personen</button>
-          <h2>${esc(p.name)}${p.aktiv ? '' : ' <span class="marke">deaktiviert</span>'}</h2>
+          <h2>${esc(p.name)}${p.gast ? ' <span class="marke">Gästekonto</span>' : ''}${p.aktiv ? '' : ' <span class="marke">deaktiviert</span>'}</h2>
           <span class="saldo ${saldoKlasse(p.saldoCent)}">Kontostand ${euro(p.saldoCent)}</span>
         </header>
         <section class="inhalt spalten">
           <div class="kasten">
             <h3>Guthaben hinzufügen</h3>
-            <p class="leise">Z. B. nach Eingang einer PayPal-Zahlung. Negativ für Auszahlung oder Korrektur.</p>
+            <p class="leise">${p.gast ? 'Gästekonto: bekommt keine Mail und zählt nicht zu den Schulden. Ausgleichen, wenn z. B. die Abteilung die Gästekaffees bezahlt.' : 'Z. B. nach Eingang einer PayPal-Zahlung. Negativ für Auszahlung oder Korrektur.'}</p>
             ${p.saldoCent < 0 ? `<button class="knopf haupt" data-aktion="guthaben" data-wert="${-p.saldoCent}">Schulden ausgleichen (${euro(-p.saldoCent)})</button>` : ''}
             <div class="reihe">
               ${[500, 1000, 2000].map((c) => `<button class="knopf" data-aktion="guthaben" data-wert="${c}">+ ${euro(c)}</button>`).join('')}
@@ -279,15 +319,15 @@ const ANSICHTEN = {
               <input name="notiz" placeholder="Notiz (optional)" maxlength="100">
               <button class="knopf haupt">Guthaben buchen</button>
             </form>
-            ${zahlungen.length ? `<h4>Letzte Eingänge</h4><ul class="liste">${zahlungen.map((z) => `<li>${esc(z.datum)} · ${euro(z.betragCent, { vorzeichen: true })}${z.notiz ? ` · ${esc(z.notiz)}` : ''}</li>`).join('')}</ul>` : ''}
+            ${zahlungen.length ? `<h4>Letzte Eingänge</h4><table class="tabelle eingaenge">${zahlungen.map((z) => `<tr><td>${esc(z.datum.split('-').reverse().join('.'))}</td><td class="zahl">${euro(z.betragCent, { vorzeichen: true })}</td><td class="leise">${esc(z.notiz)}</td><td class="zahl"><button class="knopf" data-aktion="storno" data-id="${z.id}">Stornieren</button></td></tr>`).join('')}</table>` : ''}
           </div>
           <div class="kasten">
-            <h3>Ausweis</h3>
+            ${p.gast ? '' : `<h3>Ausweis</h3>
             ${p.kartenHash ? '<p>Ein Ausweis ist zugeordnet.</p>' : '<p class="leise">Kein Ausweis zugeordnet.</p>'}
             <div class="reihe">
               ${p.aktiv ? `<button class="knopf haupt" data-aktion="karte-zuordnen">${p.kartenHash ? 'Anderen Ausweis zuordnen' : 'Ausweis zuordnen'}</button>` : ''}
               ${p.kartenHash ? '<button class="knopf" data-aktion="karte-loesen">Zuordnung lösen (verloren)</button>' : ''}
-            </div>
+            </div>`}
             <h3>Striche ${esc(L.monatsName(monat))}</h3>
             <table class="tabelle">
               ${zustand.sorten.filter((s) => s.aktiv || striche[s.id]).map((s) => `
@@ -302,6 +342,11 @@ const ANSICHTEN = {
               <input name="name" value="${esc(p.name)}" required maxlength="60">
               <button class="knopf">Umbenennen</button>
             </form>
+            ${p.gast ? '' : `<label class="sprachwahl">Sprache an der Kasse und in der Monatsmail
+              <select data-aktion-wechsel="person-sprache">
+                <option value="de" ${p.sprache !== 'en' ? 'selected' : ''}>Deutsch</option>
+                <option value="en" ${p.sprache === 'en' ? 'selected' : ''}>English</option>
+              </select></label>`}
             <div class="reihe">
               ${p.aktiv
                 ? '<button class="knopf" data-aktion="deaktivieren">Austritt: deaktivieren</button>'
@@ -329,17 +374,18 @@ const REITER = {
   personen() {
     const alle = [...zustand.personen].sort((a, b) => a.name.localeCompare(b.name, 'de', { sensitivity: 'base' }));
     const schulden = L.schuldner(zustand).reduce((s, p) => s + p.saldoCent, 0);
+    const gaeste = L.gaesteKonto(zustand);
     return `
       <div class="spalten">
         <div class="kasten breit">
-          <h3>${alle.length} Personen <span class="leise">· offene Schulden gesamt ${euro(schulden)}</span></h3>
+          <h3>${alle.filter((p) => !p.gast).length} Personen <span class="leise">· offene Schulden ${euro(-schulden)}${gaeste ? ` · Gäste ${euro(-gaeste.saldoCent)}` : ''}</span></h3>
           <input type="search" class="suche" data-filter="personen" placeholder="Suchen …" autocomplete="off">
           <table class="tabelle klickbar" id="personen">
             <thead><tr><th>Name</th><th>Ausweis</th><th class="zahl">Kontostand</th><th></th></tr></thead>
             <tbody>
               ${alle.map((p) => `
                 <tr data-aktion="person-detail" data-id="${p.id}" class="${p.aktiv ? '' : 'inaktiv'}">
-                  <td>${esc(p.name)}${p.aktiv ? '' : ' <span class="marke">deaktiviert</span>'}</td>
+                  <td>${esc(p.name)}${p.gast ? ' <span class="marke">Gäste</span>' : ''}${p.aktiv ? '' : ' <span class="marke">deaktiviert</span>'}</td>
                   <td>${p.kartenHash ? '✓' : '<span class="leise">–</span>'}</td>
                   <td class="zahl ${saldoKlasse(p.saldoCent)}">${euro(p.saldoCent)}</td>
                   <td class="pfeil">${ICO.pfeil}</td>
@@ -353,6 +399,12 @@ const REITER = {
             <input name="name" placeholder="Vorname Nachname" required maxlength="60">
             <button class="knopf">Anlegen</button>
           </form>
+          ${gaeste ? '' : `<h3>Gästekonto</h3>
+          <p class="leise">Für Kaffee, den Besuch trinkt. Steht in der Namensliste ganz vorn, bekommt keine Mail und zählt nicht zu den Schulden.</p>
+          <button class="knopf" data-aktion="gaeste-anlegen">Gästekonto anlegen</button>`}
+          <h3>Kontenliste</h3>
+          <p class="leise">Alle Kontostände als CSV, z. B. für eine Kassenprüfung.</p>
+          <button class="knopf" data-aktion="konten-csv">Kontenliste herunterladen</button>
           <h3>Namensliste einlesen</h3>
           <p class="leise">Ein Name pro Zeile, z. B. aus der bisherigen Strichliste. Vorhandene Namen werden übersprungen.</p>
           <form data-formular="import">
@@ -430,6 +482,7 @@ const REITER = {
           <h3>Stand</h3>
           <p>Letzte Sicherung: <strong>${p.letzteErfolgreich ? new Date(p.letzteErfolgreich).toLocaleString('de-DE') : 'noch nie'}</strong></p>
           ${p.letzterFehler ? `<p class="fehlertext">Letzter Fehler: ${esc(p.letzterFehler)}</p>` : ''}
+          ${p.fremdeKasse ? '<p class="leise">Die automatische Sicherung ist angehalten, bis du wiederherstellst oder bewusst überschreibst.</p><button class="knopf gefahr" data-aktion="ueberschreiben">Sicherung im Repo überschreiben …</button>' : ''}
           <p class="leise">Automatisch jede Nacht ab 3 Uhr, nach dem Monatswechsel und nach Änderungen hier in der Verwaltung. Ohne Git-Historie: Der Zweig wird jedes Mal ersetzt.</p>
           <div class="reihe">
             <button class="knopf haupt" data-aktion="jetzt-sichern" ${sicherungLaeuft ? 'disabled' : ''}>${sicherungLaeuft ? 'Sichert …' : 'Jetzt sichern'}</button>
@@ -443,13 +496,21 @@ const REITER = {
             <label>Zweig für die Daten<input name="zweig" value="${esc(e.zweig || 'daten')}" autocapitalize="off"></label>
             <label>Token (fine-grained, nur dieses Repo, Contents: Read and write)
               <input name="token" type="password" placeholder="${geheim.token ? 'gesetzt – leer lassen zum Behalten' : 'github_pat_…'}" autocomplete="off"></label>
+            <label>Token gültig bis (für die Erinnerung)<input name="tokenAblauf" type="date" value="${esc(e.tokenAblauf ?? '')}"></label>
             <button class="knopf">Speichern</button>
           </form>
         </div>
         <div class="kasten">
           <h3>Geheimschlüssel für Ausweise</h3>
           <p class="leise">Ausweise werden nur als Hash mit diesem Schlüssel gespeichert. Für eine Wiederherstellung auf einem neuen Tablet wird er gebraucht, sonst müssen alle Ausweise neu zugeordnet werden. Bitte im Passwortsafe aufbewahren.</p>
-          ${ansicht.salzZeigen ? `<p class="geheimnis">${esc(geheim.salz)}</p>` : '<button class="knopf" data-aktion="salz-zeigen">Anzeigen</button>'}
+          ${ansicht.salzZeigen ? `<p class="geheimnis">${esc(geheim.salz)}</p>
+          <form class="reihe" data-formular="salz">
+            <input name="salz" placeholder="Schlüssel aus dem Passwortsafe" autocomplete="off" autocapitalize="off" pattern="[0-9a-f]{32}" required>
+            <button class="knopf">Übernehmen</button>
+          </form>` : '<button class="knopf" data-aktion="salz-zeigen">Anzeigen / eintragen</button>'}
+          <h3>Wiederherstellungspunkte</h3>
+          <p class="leise">Stand am Anfang der letzten Monate, z. B. nach einem Bedienfehler. Wird mit gesichert.</p>
+          ${L.wiederherstellungspunkte(zustand).map((m) => `<div class="reihe"><span>Anfang ${esc(L.monatsName(m))}</span><button class="knopf gefahr" data-aktion="punkt" data-wert="${m}">Zurücksetzen …</button></div>`).join('') || '<p class="leise">Noch keiner, der erste entsteht beim nächsten Monatswechsel.</p>'}
           <h3>Wiederherstellen</h3>
           <p class="leise">Ersetzt alle Daten auf diesem Tablet.</p>
           <form data-formular="wiederherstellen">
@@ -490,14 +551,39 @@ const REITER = {
   },
 };
 
+/** Tage bis zum Ablauf des Tokens (negativ = abgelaufen), null = unbekannt. */
+function tokenRestTage() {
+  const ablauf = zustand.einstellungen.tokenAblauf;
+  if (!ablauf || !geheim.token) return null;
+  const heute = new Date(L.tagesSchluessel(jetzt()));
+  return Math.round((new Date(ablauf) - heute) / (24 * 3600 * 1000));
+}
+
+function tokenHinweis() {
+  const tage = tokenRestTage();
+  if (tage === null || tage > TOKEN_WARNUNG_TAGE) return '';
+  const text = tage < 0 ? 'ist abgelaufen' : tage === 0 ? 'läuft heute ab' : `läuft in ${tage} Tagen ab`;
+  return `<p class="hinweisleiste">Das GitHub-Token für die Sicherung ${text}. Neues Token anlegen und unter <b>Sicherung</b> eintragen.</p>`;
+}
+
+/** „Ohne Ausweis buchen“ geht nur, wenn jemand in der Namensliste steht. */
+function namenslisteMoeglich() {
+  return L.aktivePersonen(zustand).length > 0 || Boolean(L.gaesteKonto(zustand)?.aktiv);
+}
+
 function sicherungsWarnung() {
   const e = zustand.einstellungen;
+  const tage = tokenRestTage();
+  if (tage !== null && tage <= TOKEN_WARNUNG_KASSE_TAGE) {
+    return `<p class="warnleiste">${t('warnTokenAblauf')}</p>`;
+  }
+  if (protokoll.fremdeKasse) return `<p class="warnleiste">${t('warnFremdeKasse')}</p>`;
   if (!e.repo || !geheim.token) {
-    return L.aktivePersonen(zustand).length ? '<p class="warnleiste">Sicherung nicht eingerichtet</p>' : '';
+    return L.aktivePersonen(zustand).length ? `<p class="warnleiste">${t('warnNichtEingerichtet')}</p>` : '';
   }
   const letzte = protokoll.letzteErfolgreich ? new Date(protokoll.letzteErfolgreich) : null;
   if (!letzte || jetzt() - letzte > WARNUNG_SICHERUNG_TAGE * 24 * 3600 * 1000) {
-    return '<p class="warnleiste">Sicherung seit mehreren Tagen fehlgeschlagen – bitte Verwalter informieren</p>';
+    return `<p class="warnleiste">${t('warnSicherung')}</p>`;
   }
   return '';
 }
@@ -510,6 +596,8 @@ function zeichnen() {
 // ---------------------------------------------------------------- Abläufe
 
 function personGewaehlt(personId) {
+  const person = L.personFinden(zustand, personId);
+  if (person.sprache && person.sprache !== 'de') spracheSetzen(person.sprache);
   const sorten = L.aktiveSorten(zustand);
   if (sorten.length === 0) {
     meldung('Es ist keine Sorte eingerichtet.');
@@ -542,15 +630,18 @@ async function rueckgaengigMachen() {
 async function karteGelesen(uid) {
   const hash = await kartenHash(uid, geheim.salz);
   if (ansicht.name === 'zuordnen') {
-    return aktion(async () => {
-      const bisher = zustand.personen.find((p) => p.kartenHash === hash && p.id !== ansicht.personId);
-      if (bisher && !(await frage(`Dieser Ausweis gehört bisher zu ${bisher.name}. Trotzdem umhängen?`, { ja: 'Umhängen' }))) return;
-      L.karteZuordnen(zustand, ansicht.personId, hash, { uebernehmen: true });
-      await verwaltungGeaendert();
-      meldung('Ausweis zugeordnet.', 'ok');
-      zeige('personDetail', { personId: ansicht.personId });
-    });
+    const bisher = zustand.personen.find((p) => p.kartenHash === hash && p.id !== ansicht.personId);
+    if (bisher && !(await frage(`Dieser Ausweis gehört bisher zu ${bisher.name}. Trotzdem umhängen?`, { ja: 'Umhängen' }))) return;
+    L.karteZuordnen(zustand, ansicht.personId, hash, { uebernehmen: true });
+    await verwaltungGeaendert();
+    meldung('Ausweis zugeordnet.', 'ok');
+    zeige('personDetail', { personId: ansicht.personId });
+    return;
   }
+  // Hält jemand den Ausweis länger hin, liest der Leser ihn evtl. mehrfach.
+  const jetztMs = performance.now();
+  if (letzteKarte.hash === hash && jetztMs - letzteKarte.zeit < GLEICHE_KARTE_MS) return;
+  letzteKarte = { hash, zeit: jetztMs };
   // In der Verwaltung und bei der PIN-Eingabe werden Ausweise ignoriert.
   if (['verwaltung', 'personDetail', 'pin'].includes(ansicht.name)) return;
   const person = L.personZuKarte(zustand, hash);
@@ -572,7 +663,7 @@ function verwaltungOeffnen() {
 async function pinPruefen() {
   const eingabe = ansicht.eingabe;
   const e = zustand.einstellungen;
-  if (pinGesperrtBis > Date.now()) return zeichnen();
+  if ((protokoll.pinGesperrtBis ?? 0) > Date.now()) return zeichnen();
   if (!e.pinHash) {
     if (eingabe.length < 4) return meldung('Die PIN braucht mindestens 4 Ziffern.');
     if (!ansicht.ersteEingabe) return zeige('pin', { eingabe: '', ersteEingabe: eingabe });
@@ -586,11 +677,16 @@ async function pinPruefen() {
     return zeige('verwaltung', { reiter: 'personen' });
   }
   if ((await pinHash(eingabe, e.pinSalz)) === e.pinHash) {
-    pinFehlversuche = 0;
+    protokoll.pinFehlversuche = 0;
+    await protokollSpeichern();
     return zeige('verwaltung', { reiter: 'personen' });
   }
-  pinFehlversuche += 1;
-  if (pinFehlversuche >= 3) pinGesperrtBis = Date.now() + 2 ** (pinFehlversuche - 3) * 30 * 1000;
+  // Fehlversuche werden gespeichert, damit ein Neuladen die Sperre nicht aufhebt.
+  protokoll.pinFehlversuche = (protokoll.pinFehlversuche ?? 0) + 1;
+  if (protokoll.pinFehlversuche >= 3) {
+    protokoll.pinGesperrtBis = Date.now() + 2 ** Math.min(protokoll.pinFehlversuche - 3, 10) * 30 * 1000;
+  }
+  await protokollSpeichern();
   meldung('Falsche PIN.');
   zeige('pin', { eingabe: '' });
 }
@@ -611,6 +707,8 @@ function herunterladen(dateiname, inhalt, typ) {
 
 async function wiederherstellen(neuerZustand, salz) {
   zustand = neuerZustand;
+  protokoll.fremdeKasse = false;
+  await protokollSpeichern();
   if (salz) geheim.salz = salz.trim();
   L.monatSicherstellen(zustand, jetzt());
   await speichern();
@@ -621,13 +719,39 @@ async function wiederherstellen(neuerZustand, salz) {
 
 // ---------------------------------------------------------------- Sicherung
 
+/**
+ * Nach dem Eintragen von Repo und Token: Liegt dort schon eine Sicherung einer
+ * anderen Kasse (z. B. beim Einrichten eines Ersatz-Tablets), gleich anbieten,
+ * sie zu übernehmen, statt sie später zu überschreiben.
+ */
+async function vorhandeneSicherungAnbieten() {
+  const e = zustand.einstellungen;
+  if (!e.repo || !geheim.token) return;
+  let vorhanden;
+  try {
+    vorhanden = await vonGithubLaden({ repo: e.repo, zweig: e.zweig || 'daten', token: geheim.token });
+  } catch {
+    return; // keine Sicherung oder Zugriff klappt nicht: zeigt sich beim Sichern
+  }
+  if (vorhanden.kassenId === zustand.kassenId) return;
+  const anzahl = vorhanden.personen.filter((p) => !p.gast).length;
+  if (!(await frage(`Im Repo liegt schon eine Sicherung mit ${anzahl} Personen. Auf dieses Tablet übernehmen? Danach unter „Geheimschlüssel“ den Schlüssel aus dem Passwortsafe eintragen, damit die Ausweise erkannt werden.`, { ja: 'Übernehmen', nein: 'Nein' }))) {
+    protokoll.fremdeKasse = true;
+    await protokollSpeichern();
+    zeichnen();
+    return;
+  }
+  await wiederherstellen(vorhanden, '');
+  zeige('verwaltung', { reiter: 'sicherung', salzZeigen: true });
+}
+
 function dringendSichern() {
   protokoll.dringend = true;
   protokollSpeichern();
   setTimeout(sicherungPruefen, 5000);
 }
 
-async function sichern() {
+async function sichern({ erzwingen = false } = {}) {
   if (sicherungLaeuft) return;
   sicherungLaeuft = true;
   protokoll.letzterVersuch = jetzt().toISOString();
@@ -637,11 +761,15 @@ async function sichern() {
       zweig: zustand.einstellungen.zweig || 'daten',
       token: geheim.token,
       dateien: sicherungsDateien(zustand, jetzt()),
+      kassenId: zustand.kassenId,
+      erzwingen,
     });
     protokoll.letzteErfolgreich = jetzt().toISOString();
     protokoll.letzterFehler = null;
     protokoll.dringend = false;
+    protokoll.fremdeKasse = false;
   } catch (fehler) {
+    if (fehler instanceof FremdeKasseFehler) protokoll.fremdeKasse = true;
     protokoll.letzterFehler = fehler instanceof L.KassenFehler ? fehler.message : `Netzwerk: ${fehler.message}`;
     throw fehler;
   } finally {
@@ -656,7 +784,7 @@ async function sicherungPruefen() {
     await speichern();
     protokoll.dringend = true;
   }
-  if (!zustand.einstellungen.repo || !geheim.token) return;
+  if (!zustand.einstellungen.repo || !geheim.token || protokoll.fremdeKasse) return;
   if (!sicherungFaellig({ jetzt: jetzt(), ...protokoll })) return;
   try {
     await sichern();
@@ -668,6 +796,7 @@ async function sicherungPruefen() {
 
 const KLICKS = {
   ruhe: zurRuhe,
+  sprache: (el) => { spracheSetzen(el.dataset.wert); zeichnen(); },
   namen: () => { zeige('namen', { buchstabe: null }); zeitgeberSetzen(LISTE_TIMEOUT_MS, zurRuhe); },
   buchstabe: (el) => { zeige('namen', { buchstabe: el.dataset.wert || null }); zeitgeberSetzen(LISTE_TIMEOUT_MS, zurRuhe); },
   person: (el) => personGewaehlt(el.dataset.id),
@@ -722,7 +851,7 @@ const KLICKS = {
     await verwaltungGeaendert();
     zeichnen();
   },
-  csv: (el) => herunterladen(`kaffeekasse-${el.dataset.wert}.csv`, `﻿${L.monatAlsCsv(zustand, el.dataset.wert)}`, 'text/csv'),
+  csv: (el) => herunterladen(`kaffeekasse-${el.dataset.wert}.csv`, `\uFEFF${L.monatAlsCsv(zustand, el.dataset.wert)}`, 'text/csv'),
   drucken: () => window.print(),
   'jetzt-sichern': async () => {
     const p = sichern();
@@ -739,6 +868,36 @@ const KLICKS = {
     herunterladen(`kaffeekasse-stand-${datum}.json`, sicherungsDateien(zustand, jetzt())['stand.json'], 'application/json');
   },
   'salz-zeigen': () => zeige('verwaltung', { reiter: 'sicherung', salzZeigen: true }),
+  storno: async (el) => {
+    const z = zustand.zahlungen.find((x) => x.id === el.dataset.id);
+    if (!z || !(await frage(`Eingang vom ${z.datum.split('-').reverse().join('.')} über ${euro(z.betragCent)} stornieren?`, { ja: 'Stornieren', gefahr: true }))) return;
+    L.zahlungStornieren(zustand, z.id);
+    await verwaltungGeaendert();
+    meldung('Eingang storniert.', 'ok');
+    zeichnen();
+  },
+  'gaeste-anlegen': async () => {
+    L.gaesteKontoAnlegen(zustand);
+    await verwaltungGeaendert();
+    meldung('Gästekonto angelegt. Es steht in der Namensliste ganz vorn.', 'ok');
+    zeichnen();
+  },
+  'konten-csv': () => herunterladen(`kaffeekasse-konten-${L.tagesSchluessel(jetzt())}.csv`, `\uFEFF${L.kontenAlsCsv(zustand, jetzt())}`, 'text/csv'),
+  punkt: async (el) => {
+    const m = el.dataset.wert;
+    if (!(await frage(`Alle Daten auf den Stand vom Anfang ${L.monatsName(m)} zurücksetzen? Alles danach Gebuchte geht verloren.`, { ja: 'Zurücksetzen', gefahr: true }))) return;
+    zustand = L.zustandAusPunkt(zustand, m);
+    L.monatSicherstellen(zustand, jetzt());
+    await verwaltungGeaendert();
+    meldung(`Zurückgesetzt auf Anfang ${L.monatsName(m)}.`, 'ok');
+    zeige('verwaltung', { reiter: 'personen' });
+  },
+  ueberschreiben: async () => {
+    if (!(await frage('Die Sicherung im Repo stammt von einer anderen Kasse. Wirklich mit dem Stand dieses Tablets überschreiben? Die dortigen Daten gehen verloren.', { ja: 'Überschreiben', gefahr: true }))) return;
+    await sichern({ erzwingen: true });
+    meldung('Gesichert.', 'ok');
+    zeichnen();
+  },
 };
 
 const FORMULARE = {
@@ -780,10 +939,19 @@ const FORMULARE = {
   github: async (f) => {
     zustand.einstellungen.repo = f.repo.value.trim();
     zustand.einstellungen.zweig = f.zweig.value.trim() || 'daten';
+    zustand.einstellungen.tokenAblauf = f.tokenAblauf.value;
     if (f.token.value.trim()) geheim.token = f.token.value.trim();
     await speicher.schreiben('geheim', geheim);
     await speichern();
     meldung('Gespeichert.', 'ok');
+    zeichnen();
+    await vorhandeneSicherungAnbieten();
+  },
+  salz: async (f) => {
+    if (!(await frage('Geheimschlüssel ersetzen? Ausweise, die mit dem bisherigen Schlüssel zugeordnet wurden, werden dann nicht mehr erkannt.', { ja: 'Ersetzen', gefahr: true }))) return;
+    geheim.salz = f.salz.value.trim().toLowerCase();
+    await speicher.schreiben('geheim', geheim);
+    meldung('Geheimschlüssel übernommen.', 'ok');
     zeichnen();
   },
   wiederherstellen: async (f, absender) => {
@@ -808,6 +976,11 @@ const FORMULARE = {
 };
 
 const WECHSEL = {
+  'person-sprache': async (el) => {
+    L.personSpracheSetzen(zustand, ansicht.personId, el.value);
+    await verwaltungGeaendert();
+    meldung(el.value === 'en' ? 'Sprache: Englisch.' : 'Sprache: Deutsch.', 'ok');
+  },
   monat: (el) => zeige('verwaltung', { reiter: 'monate', monat: el.value }),
   'datei-wiederherstellen': async (el) => {
     const datei = el.files?.[0];
@@ -833,6 +1006,13 @@ function ereignisseVerbinden() {
   app.addEventListener('click', (ev) => {
     const el = ev.target.closest('[data-aktion]');
     if (!el || el.disabled) return;
+    // Zweiter Tipp eines Doppeltipps landet sonst im neuen Bild (z. B. auf „Rückgängig“).
+    const zeit = performance.now();
+    if (zeit - ansichtSeit < KLICK_SPERRE_MS) return;
+    // Derselbe Knopf zweimal kurz hintereinander (z. B. „+5 €“) zählt nur einmal.
+    const schluessel = `${el.dataset.aktion}:${el.dataset.wert ?? ''}:${el.dataset.id ?? ''}`;
+    if (!WIEDERHOLBAR.has(el.dataset.aktion) && schluessel === letzterKlick.schluessel && zeit - letzterKlick.zeit < KLICK_SPERRE_MS) return;
+    letzterKlick = { schluessel, zeit };
     const fn = KLICKS[el.dataset.aktion];
     if (fn) aktion(() => fn(el));
   });
@@ -907,7 +1087,8 @@ function testhilfeEinblenden() {
 // ---------------------------------------------------------------- Start
 
 async function start() {
-  zustand = (await speicher.lesen('zustand')) ?? L.neuerZustand();
+  const gespeichert = await speicher.lesen('zustand');
+  zustand = gespeichert ? L.zustandAktualisieren(gespeichert) : L.neuerZustand();
   geheim = (await speicher.lesen('geheim')) ?? { token: '', salz: neuesSalz() };
   protokoll = (await speicher.lesen('protokoll')) ?? { letzteErfolgreich: null, letzterVersuch: null, letzterFehler: null, dringend: false };
   L.monatSicherstellen(zustand, jetzt());

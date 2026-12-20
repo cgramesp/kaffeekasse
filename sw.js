@@ -2,10 +2,10 @@
 // startet. Erst Netz (damit Updates sofort ankommen), sonst Zwischenspeicher.
 // Anfragen an GitHub (Sicherung) werden nie zwischengespeichert.
 
-const CACHE = 'kaffeekasse-v1';
+const CACHE = 'kaffeekasse-d0f2db7';
 const DATEIEN = [
   './', 'index.html', 'manifest.webmanifest', 'css/app.css', 'icons/icon.svg',
-  'js/app.js', 'js/logik.js', 'js/karte.js', 'js/sicherung.js', 'js/speicher.js',
+  'js/app.js', 'js/logik.js', 'js/karte.js', 'js/sicherung.js', 'js/speicher.js', 'js/sprache.js',
 ];
 
 self.addEventListener('install', (ev) => {

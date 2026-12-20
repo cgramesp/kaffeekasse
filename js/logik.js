@@ -5,10 +5,13 @@
 // Datensparsamkeit: Es werden keine Uhrzeiten und kein Verlauf einzelner Tassen
 // gespeichert, nur Anzahl und Betrag je Person, Monat und Sorte.
 
-export const ZUSTANDS_VERSION = 1;
+export const ZUSTANDS_VERSION = 3;
 
-/** Abgeschlossene Monate werden so viele Monate aufbewahrt. */
+/** Abgeschlossene Monate und Eingänge werden so viele Monate aufbewahrt. */
 export const AUFBEWAHRUNG_MONATE = 13;
+
+/** So viele monatliche Wiederherstellungspunkte werden behalten. */
+export const WIEDERHERSTELLUNGSPUNKTE = 3;
 
 export class KassenFehler extends Error {}
 
@@ -16,16 +19,19 @@ export class KassenFehler extends Error {}
 export function neuerZustand() {
   const zustand = {
     version: ZUSTANDS_VERSION,
+    kassenId: zufallsKennung(),
     naechsteId: 1,
     personen: [],
     sorten: [],
     monate: {},
     zahlungen: [],
+    wiederherstellungspunkte: {},
     einstellungen: {
       pinHash: null,
       paypalMe: '',
       repo: '',
       zweig: 'daten',
+      tokenAblauf: '',
     },
   };
   // Startsorten und -preise (entschieden 16.12.2026); änderbar in der Verwaltung.
@@ -35,6 +41,24 @@ export function neuerZustand() {
   ]) {
     sorteAnlegen(zustand, name, preisCent);
   }
+  return zustand;
+}
+
+/** Zufällige Kennung einer Kasse: Eine Sicherung wird nur von derselben Kasse überschrieben. */
+export function zufallsKennung() {
+  return globalThis.crypto.randomUUID();
+}
+
+/** Bringt einen gespeicherten Zustand älterer Versionen auf den aktuellen Stand. */
+export function zustandAktualisieren(zustand) {
+  zustand.kassenId ??= zufallsKennung();
+  zustand.wiederherstellungspunkte ??= {};
+  zustand.einstellungen.tokenAblauf ??= '';
+  for (const p of zustand.personen) {
+    p.gast ??= false;
+    p.sprache ??= 'de';
+  }
+  zustand.version = ZUSTANDS_VERSION;
   return zustand;
 }
 
@@ -61,12 +85,12 @@ function centPruefen(cent, bezeichnung) {
 
 // ---------------------------------------------------------------- Personen
 
-export function personAnlegen(zustand, name) {
+export function personAnlegen(zustand, name, { gast = false } = {}) {
   const bereinigt = nameBereinigen(name);
   if (zustand.personen.some((p) => gleicherName(p.name, bereinigt))) {
     throw new KassenFehler(`„${bereinigt}“ gibt es schon.`);
   }
-  const person = { id: neueId(zustand, 'p'), name: bereinigt, aktiv: true, kartenHash: null, saldoCent: 0 };
+  const person = { id: neueId(zustand, 'p'), name: bereinigt, aktiv: true, kartenHash: null, saldoCent: 0, gast, sprache: 'de' };
   zustand.personen.push(person);
   return person;
 }
@@ -93,6 +117,16 @@ export function personenImportieren(zustand, text) {
 export function personFinden(zustand, personId) {
   const person = zustand.personen.find((p) => p.id === personId);
   if (!person) throw new KassenFehler('Person nicht gefunden.');
+  return person;
+}
+
+export const PERSONEN_SPRACHEN = ['de', 'en'];
+
+/** Sprache der Person: Kasse begrüßt sie darin, die Monatsmail ist darin verfasst. */
+export function personSpracheSetzen(zustand, personId, sprache) {
+  if (!PERSONEN_SPRACHEN.includes(sprache)) throw new KassenFehler('Unbekannte Sprache.');
+  const person = personFinden(zustand, personId);
+  person.sprache = sprache;
   return person;
 }
 
@@ -127,10 +161,23 @@ export function personLoeschen(zustand, personId) {
   for (const monat of Object.values(zustand.monate)) delete monat.striche[personId];
 }
 
-/** Aktive Personen alphabetisch (deutsche Sortierung). */
+/**
+ * Gästekonto: für Kaffee, den Besuch trinkt. Keine Mail, zählt nicht zu den
+ * Schulden; der Stand zeigt, was Gäste insgesamt getrunken haben.
+ */
+export function gaesteKontoAnlegen(zustand) {
+  if (gaesteKonto(zustand)) throw new KassenFehler('Es gibt schon ein Gästekonto.');
+  return personAnlegen(zustand, 'Gäste', { gast: true });
+}
+
+export function gaesteKonto(zustand) {
+  return zustand.personen.find((p) => p.gast && p.aktiv) ?? null;
+}
+
+/** Aktive Personen alphabetisch (deutsche Sortierung), ohne Gästekonto. */
 export function aktivePersonen(zustand) {
   return zustand.personen
-    .filter((p) => p.aktiv)
+    .filter((p) => p.aktiv && !p.gast)
     .sort((a, b) => a.name.localeCompare(b.name, 'de', { sensitivity: 'base' }));
 }
 
@@ -154,6 +201,7 @@ export function personZuKarte(zustand, kartenHash) {
 export function karteZuordnen(zustand, personId, kartenHash, { uebernehmen = false } = {}) {
   const person = personFinden(zustand, personId);
   if (!person.aktiv) throw new KassenFehler('Die Person ist deaktiviert.');
+  if (person.gast) throw new KassenFehler('Dem Gästekonto wird kein Ausweis zugeordnet.');
   const bisher = zustand.personen.find((p) => p.kartenHash === kartenHash && p.id !== personId);
   if (bisher && !uebernehmen) {
     throw new KassenFehler(`Dieser Ausweis gehört schon zu ${bisher.name}.`);
@@ -258,7 +306,40 @@ export function monatSicherstellen(zustand, heute) {
   if (!zustand.monate[aktuell]) {
     zustand.monate[aktuell] = { abgeschlossen: false, striche: {} };
   }
+  // Eingänge gleich lange aufbewahren wie Monate.
+  zustand.zahlungen = zustand.zahlungen.filter((z) => monatsDifferenz(z.datum.slice(0, 7), aktuell) <= AUFBEWAHRUNG_MONATE);
+  // Beim Monatswechsel den Stand als Wiederherstellungspunkt festhalten
+  // (Schutz gegen Bedienfehler, da die Sicherung keine Historie hat).
+  if (abgeschlossen.length) punktAnlegen(zustand, aktuell);
   return abgeschlossen.sort();
+}
+
+function punktAnlegen(zustand, monat) {
+  // Ein vorhandener Punkt bleibt (z. B. nach einem Zurücksetzen): Er zeigt den echten Monatsanfang.
+  if (zustand.wiederherstellungspunkte?.[monat]) return;
+  const { wiederherstellungspunkte, ...ohnePunkte } = zustand;
+  zustand.wiederherstellungspunkte = { ...(wiederherstellungspunkte ?? {}), [monat]: JSON.stringify(ohnePunkte) };
+  const schluessel = Object.keys(zustand.wiederherstellungspunkte).sort();
+  for (const alt of schluessel.slice(0, -WIEDERHERSTELLUNGSPUNKTE)) delete zustand.wiederherstellungspunkte[alt];
+}
+
+/** Monate mit Wiederherstellungspunkt, neueste zuerst. */
+export function wiederherstellungspunkte(zustand) {
+  return Object.keys(zustand.wiederherstellungspunkte ?? {}).sort().reverse();
+}
+
+/**
+ * Gibt den Zustand vom Anfang des Monats `monat` zurück (neues Objekt).
+ * Die Wiederherstellungspunkte selbst bleiben erhalten, damit man wieder
+ * zu einem anderen Punkt wechseln kann.
+ */
+export function zustandAusPunkt(zustand, monat) {
+  const text = zustand.wiederherstellungspunkte?.[monat];
+  if (!text) throw new KassenFehler('Diesen Wiederherstellungspunkt gibt es nicht.');
+  const alt = zustandAktualisieren(JSON.parse(text));
+  alt.wiederherstellungspunkte = { ...zustand.wiederherstellungspunkte };
+  alt.kassenId = zustand.kassenId;
+  return alt;
 }
 
 // ---------------------------------------------------------------- Buchen
@@ -358,6 +439,15 @@ export function guthabenHinzufuegen(zustand, personId, betragCent, heute, notiz 
   return zahlung;
 }
 
+/** Storniert einen Eingang (z. B. versehentlich doppelt gebucht): Betrag zurück, Eintrag weg. */
+export function zahlungStornieren(zustand, zahlungId) {
+  const zahlung = zustand.zahlungen.find((z) => z.id === zahlungId);
+  if (!zahlung) throw new KassenFehler('Diesen Eingang gibt es nicht mehr.');
+  personFinden(zustand, zahlung.personId).saldoCent -= zahlung.betragCent;
+  zustand.zahlungen = zustand.zahlungen.filter((z) => z.id !== zahlungId);
+  return zahlung;
+}
+
 /** Wandelt eine Eingabe wie "4,20", "4.2" oder "-3" in Cent um. */
 export function euroZuCent(text) {
   const t = String(text).trim().replace(/\s|€/g, '').replace(',', '.');
@@ -406,22 +496,43 @@ export function monatsUebersicht(zustand, monat) {
   return { monat, abgeschlossen: daten.abgeschlossen, zeilen, summeCent, sorten };
 }
 
+function csvFeld(wert) {
+  const s = String(wert);
+  return /[;"\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+
+/** Text für CSV: beginnt er mit = + - @, würde Excel ihn als Formel ausführen. */
+function csvText(wert) {
+  const s = String(wert);
+  return csvFeld(/^[=+\-@\t\r]/.test(s) ? `'${s}` : s);
+}
+
+const csvEuro = (cent) => (cent / 100).toFixed(2).replace('.', ',');
+
 /** Monatsübersicht als CSV (Semikolon, für deutsches Excel). */
 export function monatAlsCsv(zustand, monat) {
   const { zeilen } = monatsUebersicht(zustand, monat);
-  const feld = (w) => {
-    const s = String(w);
-    return /[;"\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-  };
-  const euro = (cent) => (cent / 100).toFixed(2).replace('.', ',');
   const ausgabe = [['Monat', 'Name', 'Sorte', 'Anzahl', 'Betrag (EUR)', 'Kontostand aktuell (EUR)'].join(';')];
   for (const z of zeilen) {
     for (const [sorteId, werte] of Object.entries(z.proSorte)) {
       const sorte = zustand.sorten.find((s) => s.id === sorteId);
-      ausgabe.push([monat, z.name, sorte?.name ?? sorteId, werte.anzahl, euro(werte.betragCent), euro(z.saldoCent)]
-        .map(feld).join(';'));
+      ausgabe.push([monat, csvText(z.name), csvText(sorte?.name ?? sorteId), werte.anzahl,
+        csvEuro(werte.betragCent), csvEuro(z.saldoCent)].join(';'));
     }
   }
+  return `${ausgabe.join('\n')}\n`;
+}
+
+/** Alle Konten als CSV, z. B. für eine Kassenprüfung. */
+export function kontenAlsCsv(zustand, heute) {
+  const ausgabe = [['Stand', 'Name', 'Art', 'Ausweis', 'Kontostand (EUR)'].join(';')];
+  const sortiert = [...zustand.personen].sort((a, b) => a.name.localeCompare(b.name, 'de', { sensitivity: 'base' }));
+  for (const p of sortiert) {
+    const art = p.gast ? 'Gästekonto' : p.aktiv ? 'aktiv' : 'deaktiviert';
+    ausgabe.push([tagesSchluessel(heute), csvText(p.name), art, p.kartenHash ? 'ja' : 'nein', csvEuro(p.saldoCent)].join(';'));
+  }
+  const summe = zustand.personen.reduce((s, p) => s + p.saldoCent, 0);
+  ausgabe.push([tagesSchluessel(heute), 'Summe aller Konten', '', '', csvEuro(summe)].join(';'));
   return `${ausgabe.join('\n')}\n`;
 }
 
@@ -430,7 +541,7 @@ export function monatsListe(zustand) {
   return Object.keys(zustand.monate).sort().reverse();
 }
 
-/** Personen mit Schulden, höchste zuerst. */
+/** Personen mit Schulden, höchste zuerst (ohne Gästekonto). */
 export function schuldner(zustand) {
-  return zustand.personen.filter((p) => p.saldoCent < 0).sort((a, b) => a.saldoCent - b.saldoCent);
+  return zustand.personen.filter((p) => p.saldoCent < 0 && !p.gast).sort((a, b) => a.saldoCent - b.saldoCent);
 }
